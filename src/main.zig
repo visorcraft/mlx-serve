@@ -26,6 +26,7 @@ const chat_mod = @import("host/chat/chat.zig");
 const server_mod = @import("host/http/server.zig");
 const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 const ablation_api = @import("host/api/ablation.zig");
+const mongrelkv_api = @import("host/api/mongrelkv.zig");
 const launchSsmCheckpointStride = @import("engines/mlx/admission/hot_cache_plan.zig").launchSsmCheckpointStride;
 const ane_lm = @import("engines/ane/lm.zig");
 const status = @import("host/status.zig");
@@ -389,6 +390,20 @@ fn printUsage(io: std.Io) void {
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
+        \\  --enable-mongrel-kv-dir <dir>
+        \\                      Allow loading MongrelKV (.mkkv/.mhsp/.chsp) pages
+        \\                        confined to <dir> (repeatable; disabled by default).
+        \\  --mongrel-kv-hmac-key-file <path>
+        \\                      Require RFC 2104 HMAC-SHA256 verification on companion
+        \\                        MongrelKV manifests using key from <path> (0600).
+        \\  --mongrel-kv-system-prompt-sha256 <hex>
+        \\                      Require MongrelKV manifests to match this 64-hex
+        \\                        system_prompt_sha256 digest.
+        \\  --mongrel-kv-base-fingerprint <hex>
+        \\                      Require MongrelKV manifests to match this 64-hex
+        \\                        vo_basis_sha256 base-model fingerprint.
+        \\  --enable-mongrel-kv-inline
+        \\                      Opt in to inline base64 MongrelKV page payloads.
         \\  --cache-transfer    Enable HTTP KV-cache transfer (`POST /v1/cache/export`
         \\                        and `POST /v1/cache/import`) for loopback peers.
         \\  --cache-transfer-key-file <path>
@@ -867,6 +882,12 @@ pub fn main(init: std.process.Init) !void {
     var kv_attn_mode: server_mod.KvAttnMode = .auto;
     var ablation_profiles: ?[]const u8 = null;
     var ablation_key_file: ?[]const u8 = null;
+    var mongrel_kv_dirs = std.ArrayList([]const u8).empty;
+    defer mongrel_kv_dirs.deinit(allocator);
+    var mongrel_kv_hmac_key_file: ?[]const u8 = null;
+    var mongrel_kv_sys_sha: ?[]const u8 = null;
+    var mongrel_kv_base_fp: ?[]const u8 = null;
+    var mongrel_kv_allow_inline = false;
     var api_key_file: ?[]const u8 = null;
     var api_key_given = false;
     var api_key_env_given = false;
@@ -1435,6 +1456,20 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--ablation-key-file") and i + 1 < args.len) {
             i += 1;
             ablation_key_file = args[i];
+        } else if (std.mem.eql(u8, args[i], "--enable-mongrel-kv-dir") and i + 1 < args.len) {
+            i += 1;
+            try mongrel_kv_dirs.append(allocator, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--mongrel-kv-hmac-key-file") and i + 1 < args.len) {
+            i += 1;
+            mongrel_kv_hmac_key_file = args[i];
+        } else if (std.mem.eql(u8, args[i], "--mongrel-kv-system-prompt-sha256") and i + 1 < args.len) {
+            i += 1;
+            mongrel_kv_sys_sha = args[i];
+        } else if (std.mem.eql(u8, args[i], "--mongrel-kv-base-fingerprint") and i + 1 < args.len) {
+            i += 1;
+            mongrel_kv_base_fp = args[i];
+        } else if (std.mem.eql(u8, args[i], "--enable-mongrel-kv-inline")) {
+            mongrel_kv_allow_inline = true;
         } else if (std.mem.eql(u8, args[i], "--cache-transfer")) {
             cache_transfer_loopback = true;
         } else if (std.mem.eql(u8, args[i], "--cache-transfer-key-file") and i + 1 < args.len) {
@@ -1816,6 +1851,13 @@ pub fn main(init: std.process.Init) !void {
     }
     log.info("[args] kv-attn-mode: {s}\n", .{@tagName(kv_attn_mode)});
     server_mod.g_ablation = ablation_api.launch(allocator, io, ablation_profiles, ablation_key_file) catch std.process.exit(1);
+    server_mod.g_mongrel_kv = mongrelkv_api.launch(allocator, .{
+        .dirs = mongrel_kv_dirs.items,
+        .hmac_key_file = mongrel_kv_hmac_key_file,
+        .system_prompt_sha256 = mongrel_kv_sys_sha,
+        .base_fingerprint = mongrel_kv_base_fp,
+        .allow_inline = mongrel_kv_allow_inline,
+    }) catch std.process.exit(1);
 
     // Set GPU as default
     var metal_avail: bool = false;

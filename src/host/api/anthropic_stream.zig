@@ -228,6 +228,7 @@ pub fn handleAnthropicStreaming(
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,
+        .mongrel_kv = stream.takeMongrelKv(),
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,

@@ -314,6 +314,7 @@ pub fn handleStreamingGeneration(
         .priority = stream.priority,
         .return_progress = return_progress,
         .ablation = stream.ablation,
+        .mongrel_kv = stream.takeMongrelKv(),
         .adapter_id = stream.adapter_id,
         .glp = stream.glp,
         .mrope_pos = mrope.pos,

@@ -51,6 +51,7 @@ const finish_mod = @import("finish.zig");
 const scheduler_mod = @import("scheduler.zig");
 const billedKvBits = @import("admission/bills.zig").billedKvBits;
 const intree = @import("plugin/intree.zig");
+const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 
 /// Hands the plugin `prompt`, the slot's prompt or a start of it, of which its state holds the first `n` tokens.
 fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, prompt: []const u32, n: usize) !void {
@@ -801,6 +802,17 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     };
 
+    // Two-phase atomic MongrelKV page hydration on the inference thread (isolated from shared HotPrefixCache).
+    if (slot.mongrel_kv) |mk_req| {
+        prefill_tokens = try mongrelkv_hydrate.hydrateSlot(
+            xfm_ptr,
+            slot,
+            &mk_req.staged,
+            &mk_req.pinned_sha256,
+            mk_req.pinned_crc32,
+        );
+        hot_matched = mk_req.staged.pos_offset;
+    }
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{

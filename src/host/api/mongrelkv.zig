@@ -1,0 +1,237 @@
+//! Host-side CLI launch plumbing (`--enable-mongrel-kv-dir`) and HTTP handler entry
+//! point delegating fail-closed validation and staging to `sdk/mongrelkv/request.zig`.
+
+const std = @import("std");
+const log = @import("../../sdk/util/log.zig");
+const keyfile = @import("../keyfile.zig");
+const mongrelkv = @import("../../sdk/mongrelkv/root.zig");
+const model_mod = @import("../../sdk/config/model.zig");
+const Conn = @import("../http/conn.zig").Conn;
+const http_server = @import("../http/server.zig");
+const LoadedModel = @import("../registry/registry.zig").LoadedModel;
+
+pub const LaunchConfig = mongrelkv.LaunchConfig;
+pub const Rejection = mongrelkv.Rejection;
+pub const PreparedRequest = mongrelkv.PreparedRequest;
+
+pub const LaunchError = error{
+    MongrelKvInvalidDir,
+    MongrelKvHmacKeyRefused,
+    MongrelKvInvalidHexDigest,
+    OutOfMemory,
+};
+
+pub const LaunchFlags = struct {
+    dirs: []const []const u8 = &.{},
+    hmac_key_file: ?[]const u8 = null,
+    system_prompt_sha256: ?[]const u8 = null,
+    base_fingerprint: ?[]const u8 = null,
+    allow_inline: bool = false,
+};
+
+/// Resolve `--enable-mongrel-kv-dir` and companion security flags at launch.
+/// Returns `null` when disabled (zero overhead on standard serving paths).
+pub fn launch(gpa: std.mem.Allocator, flags: LaunchFlags) LaunchError!?LaunchConfig {
+    const any_set = flags.dirs.len > 0 or flags.hmac_key_file != null or
+        flags.system_prompt_sha256 != null or flags.base_fingerprint != null or flags.allow_inline;
+    if (!any_set) return null;
+
+    var cfg: LaunchConfig = .{
+        .arena = .init(gpa),
+        .allow_inline_pages = flags.allow_inline,
+    };
+    errdefer cfg.deinit();
+    const a = cfg.arena.allocator();
+
+    if (flags.dirs.len > 0) {
+        const duped = try a.alloc([]const u8, flags.dirs.len);
+        for (flags.dirs, 0..) |d, i| {
+            if (d.len == 0 or std.mem.indexOfScalar(u8, d, 0) != null) {
+                log.err("[mongrelkv] --enable-mongrel-kv-dir path must be non-empty without NUL bytes\n", .{});
+                return error.MongrelKvInvalidDir;
+            }
+            duped[i] = try a.dupe(u8, d);
+        }
+        cfg.allowed_dirs = duped;
+    }
+
+    if (flags.hmac_key_file) |kf| {
+        const key = keyfile.readTrimmedKey(a, kf) catch |e| {
+            log.err("[mongrelkv] --mongrel-kv-hmac-key-file {s} refused: {s}\n", .{ kf, keyfile.reason(e) });
+            return error.MongrelKvHmacKeyRefused;
+        };
+        if (key.len == 0) {
+            log.err("[mongrelkv] --mongrel-kv-hmac-key-file must not be empty\n", .{});
+            return error.MongrelKvHmacKeyRefused;
+        }
+        cfg.hmac_key = key;
+    }
+
+    if (flags.system_prompt_sha256) |s| {
+        const norm = mongrelkv.security.normalizeHex64(s) catch {
+            log.err("[mongrelkv] --mongrel-kv-system-prompt-sha256 must be 64 hex chars\n", .{});
+            return error.MongrelKvInvalidHexDigest;
+        };
+        cfg.expected_system_prompt_sha256 = try a.dupe(u8, &norm);
+    }
+
+    if (flags.base_fingerprint) |b| {
+        const norm = mongrelkv.security.normalizeHex64(b) catch {
+            log.err("[mongrelkv] --mongrel-kv-base-fingerprint must be 64 hex chars\n", .{});
+            return error.MongrelKvInvalidHexDigest;
+        };
+        cfg.expected_base_fingerprint = try a.dupe(u8, &norm);
+    }
+
+    log.info(
+        "[mongrelkv] enabled: {d} allowed dir(s), inline={}, hmac={}\n",
+        .{ cfg.allowed_dirs.len, cfg.allow_inline_pages, cfg.hmac_key != null },
+    );
+    return cfg;
+}
+
+/// Server-side chokepoint called by OpenAI chat/completions, Anthropic messages, and Responses handlers.
+/// Validates and stages a MongrelKV page onto `conn.mongrel_kv`; returns a 400 `Rejection` on any failure.
+pub fn forRequest(
+    allocator: std.mem.Allocator,
+    conn: *Conn,
+    root: std.json.ObjectMap,
+    lm: *const LoadedModel,
+    has_media: bool,
+) ?Rejection {
+    conn.clearMongrelKv();
+    // True zero-overhead fast path: standard non-MongrelKV requests return immediately
+    // before touching `lm.config` or building per-layer geometry.
+    if (!mongrelkv.request.hasAnyField(root)) return null;
+    const cfg = lm.config orelse return .{ .msg = "Model configuration unavailable for MongrelKV hydration" };
+    var layer_buf: [128]mongrelkv.LayerSpec = undefined;
+    const geo = geometryFromConfig(cfg, &layer_buf);
+    const launch_cfg: ?*const LaunchConfig = if (http_server.g_mongrel_kv) |*c| c else null;
+    var prep: ?*PreparedRequest = null;
+    if (mongrelkv.request.prepareForRequest(allocator, root, launch_cfg, &geo, lm.path, lm.engineBacked(), has_media, &prep)) |rej| {
+        return rej;
+    }
+    if (prep) |p| {
+        conn.mongrel_kv = p;
+    }
+    return null;
+}
+
+/// Reject multimodal payloads paired with a non-zero MongrelKV RoPE position offset before slot admission.
+pub fn rejectMultimodalWithOffset(conn: *Conn, has_media: bool) ?Rejection {
+    if (!has_media) return null;
+    if (conn.mongrel_kv) |p| {
+        if (p.staged.pos_offset > 0) {
+            conn.clearMongrelKv();
+            return .{ .msg = "Non-zero 'mongrel_kv_pos_offset' is not supported with multimodal inputs" };
+        }
+    }
+    return null;
+}
+
+pub fn geometryFromConfig(cfg: *const model_mod.ModelConfig, layer_buf: *[128]mongrelkv.LayerSpec) mongrelkv.ModelGeometry {
+    const n_layers: usize = @min(@as(usize, cfg.num_hidden_layers), layer_buf.len);
+    const arch: mongrelkv.ArchFamily = if (cfg.isQwen4())
+        .qwen4_hybrid
+    else if (std.mem.eql(u8, cfg.model_type, "nemotron_h") or
+        std.mem.eql(u8, cfg.model_type, "nemotron_h_puzzle") or
+        std.mem.eql(u8, cfg.model_type, "nemotron_h_omni"))
+        .nemotron_h_cascade
+    else if (cfg.has_hybrid_layers or cfg.full_attention_interval > 0)
+        .other
+    else
+        .standard_or_gemma;
+
+    const yarn_ext: f64 = if (cfg.yarn_factor > 1.0) @as(f64, cfg.yarn_factor) else 0.0;
+    const freq_scale: f64 = if (cfg.rope_scaling_factor > 0.0) 1.0 / @as(f64, cfg.rope_scaling_factor) else 1.0;
+
+    for (0..n_layers) |i| {
+        const li: u32 = @intCast(i);
+        const kind: @FieldType(mongrelkv.LayerSpec, "kind") = if (arch == .nemotron_h_cascade)
+            switch (cfg.layer_block_types[i]) {
+                .mamba2 => .mamba2,
+                .attention => .full,
+                else => .other,
+            }
+        else if (arch == .qwen4_hybrid)
+            if (cfg.isLinearLayer(li)) .gdn else .full
+        else if (cfg.has_hybrid_layers)
+            switch (cfg.layer_block_types[i]) {
+                .attention => if (cfg.isGlobalLayer(li)) .full else .sliding,
+                .mamba2 => .mamba2,
+                else => .other,
+            }
+        else if (cfg.isGlobalLayer(li))
+            .full
+        else
+            .sliding;
+
+        const is_global = kind == .full;
+        const hd: u32 = cfg.layerHeadDim(li);
+        const partial: f32 = if (is_global) cfg.partial_rotary_factor_global else cfg.partial_rotary_factor;
+        const rdim: u32 = if (arch == .nemotron_h_cascade)
+            0
+        else
+            @intFromFloat(@round(@as(f64, @floatFromInt(hd)) * @as(f64, partial)));
+
+        const style: mongrelkv.RopeStyle = if (arch == .nemotron_h_cascade)
+            .none
+        else if (is_global and cfg.rope_proportional)
+            .proportional
+        else if (cfg.rope_interleaved_pairs)
+            .norm
+        else
+            .neox;
+
+        layer_buf[i] = .{
+            .kind = kind,
+            .head_dim = hd,
+            .n_kv_heads = cfg.num_key_value_heads,
+            .rope_dim = rdim,
+            .rope_base = if (is_global) @as(f64, cfg.rope_theta) else @as(f64, cfg.rope_local_base_freq),
+            .rope_style = style,
+            .freq_scale = freq_scale,
+            .has_k_norm_after_rope = false,
+            .yarn_ext_factor = yarn_ext,
+        };
+    }
+
+    return .{
+        .arch = arch,
+        .model_type = cfg.model_type,
+        .num_hidden_layers = cfg.num_hidden_layers,
+        .hidden_size = cfg.hidden_size,
+        .vocab_size = cfg.vocab_size,
+        .max_context = cfg.max_position_embeddings,
+        .n_kv_heads = cfg.num_key_value_heads,
+        .head_dim = cfg.head_dim,
+        .global_head_dim = cfg.global_head_dim,
+        .has_sliding_window = cfg.has_sliding_window,
+        .sliding_window = cfg.sliding_window,
+        .sliding_window_pattern = cfg.sliding_window_pattern,
+        .rope_proportional = cfg.rope_proportional,
+        .rope_theta = @as(f64, cfg.rope_theta),
+        .rope_local_base = @as(f64, cfg.rope_local_base_freq),
+        .partial_rotary_factor_global = @as(f64, cfg.partial_rotary_factor_global),
+        .freq_scale = freq_scale,
+        .has_k_norm_after_rope = false,
+        .yarn_ext_factor = yarn_ext,
+        .layers = layer_buf[0..n_layers],
+        .gdn_nk = cfg.linear_num_key_heads,
+        .gdn_nv = cfg.linear_num_value_heads,
+        .gdn_dk = cfg.linear_key_head_dim,
+        .gdn_dv = cfg.linear_value_head_dim,
+        .gdn_dconv = cfg.linear_conv_kernel_dim,
+        .ple_index = if (cfg.ple_layer_idx >= 0) @intCast(cfg.ple_layer_idx) else 0,
+        .ple_conv_k = cfg.ple_conv_kernel,
+        .ple_ngram = cfg.ngram_size,
+        .hc = cfg.hc_count,
+        .idx_hd = cfg.indexer_head_dim,
+        .ssm_conv_kernel = cfg.mamba_conv_kernel,
+        .ssm_inner_size = cfg.mamba_num_heads * cfg.mamba_head_dim,
+        .ssm_n_groups = cfg.mamba_n_groups,
+        .ssm_state_size = cfg.ssm_state_size,
+        .ssm_n_heads = cfg.mamba_num_heads,
+        .ssm_head_dim = cfg.mamba_head_dim,
+    };
+}

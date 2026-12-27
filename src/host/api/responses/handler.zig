@@ -3,6 +3,7 @@
 const auth = @import("../../http/auth.zig");
 const std = @import("std");
 const ablation = @import("../ablation.zig");
+const mongrelkv_api = @import("../mongrelkv.zig");
 const schema_check = @import("../schema_check.zig");
 const request_mod = @import("../../../sdk/request/request.zig");
 const chat_mod = @import("../../chat/chat.zig");
@@ -367,6 +368,12 @@ fn handleResponsesInner(
         try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
         return;
     }
+    if (mongrelkv_api.forRequest(allocator, stream, root, lm, false)) |r| {
+        log.warn("POST /v1/responses -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
+        return;
+    }
+    defer stream.clearMongrelKv();
     var suppress_cjk = false;
     if (parseSuppressCjk(root, lm, &suppress_cjk)) |msg| {
         log.warn("POST /v1/responses -> 400 ({s})\n", .{msg});
@@ -522,7 +529,7 @@ fn handleResponsesInner(
     const reasoning_named = if (root.get("reasoning")) |v| v == .object else false;
     const request_effort = if (reasoning_cfg.effort) |word| reasoningEffortFromWord(word, default_budget) else null;
     const thinking = resolveThinking(gen, if (reasoning_named) reasoning_cfg.enable else null, request_effort, false, default_budget);
-    var enable_thinking = thinking.enable;
+    var enable_thinking = thinking.enable and stream.mongrel_kv == null;
     const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
     const reasoning_budget: i32 = forcedReasoningBudget(gen, if (root.get("reasoning_budget_tokens")) |v| switch (v) {
         .integer => |i| clampJsonI32(i),
@@ -679,6 +686,12 @@ fn handleResponsesInner(
             try sendErrorResponse(allocator, stream, f.status, f.kind, f.message, f.code);
             return;
         };
+    }
+    if (mongrelkv_api.rejectMultimodalWithOffset(stream, mm.embeddings != null)) |r| {
+        allocator.free(prompt_ids_raw);
+        log.warn("POST /v1/responses -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
+        return;
     }
     const prompt_ids = prompt_ids_raw;
     defer allocator.free(prompt_ids);
@@ -964,6 +977,7 @@ fn handleResponsesInner(
             .client = stream.client,
             .priority = stream.priority,
             .ablation = stream.ablation,
+            .mongrel_kv = stream.takeMongrelKv(),
             .mrope_pos = slot_mrope.pos,
             .mrope_total = slot_mrope.total,
             .mrope_delta = slot_mrope.delta,

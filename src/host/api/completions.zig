@@ -3,6 +3,7 @@
 const auth = @import("../http/auth.zig");
 const std = @import("std");
 const ablation = @import("ablation.zig");
+const mongrelkv_api = @import("mongrelkv.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../sdk/request/request.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -190,6 +191,12 @@ pub fn handleCompletions(
         try sendErrorResponse(allocator, stream, r.status, r.errorType(), r.msg, r.code);
         return;
     }
+    if (mongrelkv_api.forRequest(allocator, stream, root, lm, false)) |r| {
+        log.warn("POST /v1/completions -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
+        return;
+    }
+    defer stream.clearMongrelKv();
     var suppress_cjk = false;
     if (parseSuppressCjk(root, lm, &suppress_cjk)) |msg| {
         log.warn("POST /v1/completions -> 400 ({s})\n", .{msg});
@@ -595,6 +602,7 @@ fn handleStreamingCompletion(
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,
+        .mongrel_kv = stream.takeMongrelKv(),
         .adapter_id = stream.adapter_id,
         .glp = stream.glp,
     });

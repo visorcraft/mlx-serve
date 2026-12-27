@@ -26,6 +26,30 @@ pub fn addPreviewTest(b: *std.Build, target: std.Build.ResolvedTarget) void {
     step.dependOn(&run.step);
 }
 
+/// Hermetic MongrelKV conformance, security, RoPE, sparse-SWA, hybrid-state, and
+/// HTTP validation tests (no MLX required; runs natively on Linux and macOS).
+pub fn addMongrelKvTest(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const mk_c = libs.mongrelKvCModule(b, target, .Debug);
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/sdk/mongrelkv/conformance_test.zig"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mongrelkv_c", .module = mk_c },
+        },
+    });
+    libs.addMongrelKvSources(b, mod);
+    const tests = b.addTest(.{
+        .name = "mongrelkv-test",
+        .root_module = mod,
+    });
+    const run = b.addRunArtifact(tests);
+    run.has_side_effects = true;
+    const step = b.step("mongrelkv-test", "Hermetic MongrelKV conformance, security, RoPE, and hydration tests (no MLX)");
+    step.dependOn(&run.step);
+}
+
 /// `zig build vz-agent` → `zig-out/guest/vz-agent` (static aarch64 Linux ELF),
 /// plus the host-side unit tests wired into `zig build test`.
 ///

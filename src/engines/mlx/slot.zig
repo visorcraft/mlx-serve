@@ -27,6 +27,7 @@ const DflashModel = dflash_mod.DflashModel;
 const SubmitParams = @import("scheduler/params.zig").SubmitParams;
 const assistantSidecarEnabledForRequest = @import("spec/wiring.zig").assistantSidecarEnabledForRequest;
 const ablation_req = @import("../../sdk/request/ablation.zig");
+const mongrelkv = @import("../../sdk/mongrelkv/root.zig");
 
 pub const SlotState = enum { pending_prefill, decoding, finished, errored };
 
@@ -81,6 +82,8 @@ pub const Slot = struct {
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
+    /// Staged and verified MongrelKV page owned by this slot (null when unused).
+    mongrel_kv: ?*mongrelkv.PreparedRequest = null,
     /// The module prompt boundary this request committed when its prompt was read (`commit.commitPromptBoundary`).
     module_boundary: ?prefix_cache_mod.ModuleBoundary = null,
     /// The start of its prompt this request saved for others that share it (`prefill.readSharedStart`).
@@ -266,6 +269,7 @@ pub const Slot = struct {
     ) !*Slot {
         const slot = try allocator.create(Slot);
         errdefer allocator.destroy(slot);
+        errdefer if (params.mongrel_kv) |p| p.deinit();
 
         // A model on an engine beside MLX (llama.cpp, the Neural Engine): skip all MLX per-slot
         // allocations — the engine owns its own KV cache and forward. Build
@@ -350,25 +354,26 @@ pub const Slot = struct {
             .timeout_ns = params.timeout_ns,
             .has_tools = params.has_tools,
             .enable_thinking = params.enable_thinking,
-            // A spoken reply forwards one row a slot: no speculative round.
-            .enable_pld = params.enable_pld and params.speech == null,
+            // A spoken reply or MongrelKV-hydrated slot disables speculative rounds so draft rollback
+            // never corrupts sparse-SWA offsets or hydrated hybrid recurrent state.
+            .enable_pld = params.enable_pld and params.speech == null and params.mongrel_kv == null,
             .recall_loopback = params.recall_loopback,
             // Muse and Nemotron RADIO DFlash consume vision-conditioned
             // trunk captures; Qwen's external drafter lacks M-RoPE positions.
-            .enable_drafter = assistantSidecarEnabledForRequest(
+            .enable_drafter = params.mongrel_kv == null and assistantSidecarEnabledForRequest(
                 params.enable_drafter and params.speech == null,
                 params.vision_embeddings != null,
                 params.mrope_pos != null,
                 params.dflash != null,
                 config,
             ),
-            .drafter = params.drafter,
-            .dflash = params.dflash,
+            .drafter = if (params.mongrel_kv == null) params.drafter else null,
+            .dflash = if (params.mongrel_kv == null) params.dflash else null,
             .drafter_block_size = params.drafter_block_size,
-            .enable_mtp = params.enable_mtp and params.speech == null,
+            .enable_mtp = params.enable_mtp and params.speech == null and params.mongrel_kv == null,
             .speech = params.speech,
-            .allow_batch_mtp = params.allow_batch_mtp,
-            .mtp = if (params.mtp) |m| m.* else null,
+            .allow_batch_mtp = params.allow_batch_mtp and params.mongrel_kv == null,
+            .mtp = if (params.mongrel_kv == null) (if (params.mtp) |m| m.* else null) else null,
             .mtp_depth = params.mtp_depth,
             .pld_draft_len = params.pld_draft_len,
             .pld_key_len = params.pld_key_len,
@@ -406,8 +411,12 @@ pub const Slot = struct {
             .logprobs_buf = .empty,
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
-            .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = ablation_req.cacheVariant(params),
+            .skip_prefix_cache = params.prompt_logprobs or params.mongrel_kv != null,
+            .mongrel_kv = params.mongrel_kv,
+            .cache_variant = if (params.mongrel_kv) |mkp|
+                (ablation_req.cacheVariant(params) ^ mkp.staged.cache_variant) | 1
+            else
+                ablation_req.cacheVariant(params),
             .priority = params.priority,
         };
 
@@ -458,6 +467,7 @@ pub const Slot = struct {
             self.allocator.free(entries);
         }
         if (self.vision_embeddings) |ve| _ = mlx.mlx_array_free(ve);
+        if (self.mongrel_kv) |mkp| mkp.deinit();
         if (self.mrope_pos) |mp| self.allocator.free(mp);
         self.allocator.free(self.prompt_ids);
         self.allocator.free(self.full_prompt);

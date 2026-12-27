@@ -100,6 +100,7 @@ test {
     _ = @import("host/plugins/loader.zig");
     _ = @import("host/plugins/kit_test.zig");
     _ = @import("sdk/util/log.zig");
+    _ = @import("sdk/mongrelkv/conformance_test.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
     _ = @import("sdk/util/os_mutex.zig");

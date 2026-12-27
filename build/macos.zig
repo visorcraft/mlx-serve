@@ -140,6 +140,7 @@ const ModuleDeps = struct {
 
 fn commonSources(b: *std.Build, m: *std.Build.Module, inject: bool) void {
     libs.addImageVendorSources(b, m);
+    libs.addMongrelKvSources(b, m);
     libs.addRdmaShimSources(b, m);
     libs.addStreamSources(b, m, inject);
 }
@@ -167,6 +168,7 @@ const Shared = struct {
                 .{ .name = "agent_skills", .module = s.embedded.agent_skills },
                 .{ .name = "stb", .module = s.c_modules.stb },
                 .{ .name = "webp", .module = s.c_modules.webp },
+                .{ .name = "mongrelkv_c", .module = s.c_modules.mongrelkv_c },
             },
         });
 
@@ -522,6 +524,7 @@ fn coreTestFilters() []const []const u8 {
         "sdk.util.",
         "sdk.ane.",
         "sdk.kv.",
+        "sdk.mongrelkv.",
         "sdk.request.",
         "sdk.vision.",
         "sdk.bases.",

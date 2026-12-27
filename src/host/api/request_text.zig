@@ -95,8 +95,11 @@ pub fn partLines(part: std.json.Value, kinds: []const []const u8, sep: []const u
 /// id) > the system prompt (OpenAI `messages[0]`, Anthropic `system`, Responses
 /// `instructions`) > 0 = anonymous. Text parts hash in order like `joinedTextParts`.
 pub fn requestCacheKey(root: std.json.ObjectMap) u64 {
+    const mk_sec = @import("../../sdk/mongrelkv/root.zig").security;
+    if (root.get("cache_salt")) |v| if (v == .string and v.string.len > 0)
+        return mk_sec.hashEscapedStandardCacheSalt(1, v.string);
     if (root.get("prompt_cache_key")) |v| if (v == .string and v.string.len > 0)
-        return std.hash.Wyhash.hash(1, v.string);
+        return mk_sec.hashEscapedStandardCacheSalt(1, v.string);
     if (root.get("metadata")) |mv| if (mv == .object) {
         if (mv.object.get("user_id")) |v| if (v == .string and v.string.len > 0)
             return std.hash.Wyhash.hash(2, v.string);

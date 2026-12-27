@@ -212,6 +212,7 @@ pub fn headExclusiveFor(
 /// module-owned MTP head (`head.moduleOwned()`); per-request heads (including
 /// Qwen4's `Qwen4MtpState`) batch freely across concurrent MTP slots.
 pub fn slotExclusiveDecode(slot: *const Slot) bool {
+    if (slot.mongrel_kv != null) return true;
     const head = slot.model.mtp;
     return headExclusiveFor(
         modelExclusiveDecode(slot.model),

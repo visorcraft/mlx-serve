@@ -52,9 +52,9 @@ pub fn build(b: *std.Build) void {
     routes_build.add(b);
     // The macOS SDK; on a macOS target, the staged mlx is checked here, for every step.
     const host = config.Host.init(b, target);
-    // `preview-test`: the hermetic JPEG / Latent2RGB tests, the only graph a Linux Cloud Agent can build. Native query:
-    // it does not inherit the macOS 26.2 minos default_target.
+    // `preview-test` and `mongrelkv-test`: hermetic no-MLX test graphs runnable on Linux too.
     standalone.addPreviewTest(b, b.resolveTargetQuery(.{}));
+    standalone.addMongrelKvTest(b, b.resolveTargetQuery(.{}));
 
     // `install`, `run`, `test` for Linux and Windows, gated on the TARGET so the Linux exe can be built on any host
     // zig can target; the host gate below still guards the macOS graph.

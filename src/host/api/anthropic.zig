@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const ablation = @import("ablation.zig");
+const mongrelkv_api = @import("mongrelkv.zig");
 const schema_check = @import("schema_check.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
@@ -270,6 +271,12 @@ pub fn handleAnthropicMessages(
         try sendAnthropicError(allocator, stream, "invalid_request_error", r.msg, r.code);
         return;
     }
+    if (mongrelkv_api.forRequest(allocator, stream, root, lm, false)) |r| {
+        log.warn("POST /v1/messages -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
+        try sendAnthropicError(allocator, stream, "invalid_request_error", r.msg, r.code);
+        return;
+    }
+    defer stream.clearMongrelKv();
     var suppress_cjk = false;
     if (parseSuppressCjk(root, lm, &suppress_cjk)) |msg| {
         log.warn("POST /v1/messages -> 400 ({s})\n", .{msg});
@@ -630,7 +637,7 @@ pub fn handleAnthropicMessages(
     };
     const request_effort = if (output_cfg.effort) |word| reasoningEffortFromWord(word, default_budget) else null;
     const thinking = resolveThinking(gen, thinking_on, request_effort, config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools"))), default_budget);
-    var enable_thinking = thinking.enable;
+    var enable_thinking = thinking.enable and stream.mongrel_kv == null;
     const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
     const reasoning_budget = forcedReasoningBudget(gen, budget_tokens orelse default_budget);
     const is_stream = if (root.get("stream")) |v| v == .bool and v.bool else false;
@@ -770,6 +777,12 @@ pub fn handleAnthropicMessages(
             try sendAnthropicError(allocator, stream, f.kind, f.message, f.code);
             return;
         };
+    }
+    if (mongrelkv_api.rejectMultimodalWithOffset(stream, mm.embeddings != null)) |r| {
+        allocator.free(prompt_ids_raw);
+        log.warn("POST /v1/messages -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
+        try sendAnthropicError(allocator, stream, "invalid_request_error", r.msg, r.code);
+        return;
     }
     const prompt_ids = prompt_ids_raw;
     defer allocator.free(prompt_ids);

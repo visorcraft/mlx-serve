@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const ablation = @import("ablation.zig");
+const mongrelkv_api = @import("mongrelkv.zig");
 const request_ablation = @import("../../sdk/request/ablation.zig");
 const schema_check = @import("schema_check.zig");
 const mlx = @import("../../mlx/ffi.zig");
@@ -165,6 +166,16 @@ pub fn handleChatCompletions(
     if (ablation.forRequest(stream, root, lm)) |r| {
         log.warn("POST /v1/chat/completions -> {d} (ablation)\n", .{r.code});
         try sendErrorResponse(allocator, stream, r.status, r.errorType(), r.msg, r.code);
+        return;
+    }
+    if (mongrelkv_api.forRequest(allocator, stream, root, lm, false)) |r| {
+        log.warn("POST /v1/chat/completions -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
+        return;
+    }
+    defer stream.clearMongrelKv();
+    if (export_mode and stream.mongrel_kv != null) {
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Cache export does not support MongrelKV pages", 400);
         return;
     }
     var suppress_cjk = false;
@@ -623,7 +634,7 @@ pub fn handleChatCompletions(
     const thinking = resolveChatThinking(root, gen, config.defaultEnableThinking(tools_json != null), default_budget);
     const effort_cfg = thinking.effort;
     // The card's spoken recipes open no think block (`handleSpeech` likewise): the reply speaks from its first slot.
-    var enable_thinking = thinking.enable and speech_ask == null;
+    var enable_thinking = thinking.enable and speech_ask == null and stream.mongrel_kv == null;
 
     // Reasoning budget (max tokens in <think> block, -1 = unlimited):
     // explicit reasoning_budget_tokens > --reasoning-budget (or the model rule); an effort word sets none.
@@ -825,6 +836,12 @@ pub fn handleChatCompletions(
             try sendErrorResponse(allocator, stream, f.status, f.kind, f.message, f.code);
             return;
         };
+    }
+    if (mongrelkv_api.rejectMultimodalWithOffset(stream, mm.embeddings != null)) |r| {
+        allocator.free(prompt_ids_raw);
+        log.warn("POST /v1/chat/completions -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
+        return;
     }
     const prompt_ids = prompt_ids_raw;
     defer allocator.free(prompt_ids);

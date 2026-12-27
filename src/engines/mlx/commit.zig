@@ -252,6 +252,7 @@ pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
 /// Whether a finished slot is eligible to commit to the hot prefix cache.
 /// Shared by `commitSlotIfApplicable` and `batching/tick.zig`'s same-tick commit selection so both agree.
 pub fn commitSlotEligible(slot: *const Slot) bool {
+    if (slot.mongrel_kv != null) return false;
     if (slot.prefix_cache == null or slot.error_code != null) return false;
     if (slot.legacy_gen) |*g| {
         if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only)) return false;

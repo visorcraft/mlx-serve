@@ -19,6 +19,8 @@ const sendSseHeaders = @import("respond.zig").sendSseHeaders;
 const findHeaderValue = @import("request.zig").findHeaderValue;
 const peerIsLoopback = @import("auth.zig").peerIsLoopback;
 const AblationRequest = @import("../../sdk/request/ablation.zig").Request;
+const MongrelKvPrepared = @import("../../sdk/mongrelkv/root.zig").PreparedRequest;
+const mongrelkv_sec = @import("../../sdk/mongrelkv/root.zig").security;
 const readRequestOver = @import("request.zig").readRequestOver;
 
 /// Tracks how long a streaming connection has been SILENT so the token loops
@@ -91,6 +93,8 @@ pub const Conn = struct {
     ablation: ?AblationRequest = null,
     ablation_header: [192]u8 = undefined,
     ablation_header_len: usize = 0,
+    /// Staged and verified MongrelKV page for the current request (`api/mongrelkv.zig`), transferred into `Slot` on submit.
+    mongrel_kv: ?*MongrelKvPrepared = null,
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
@@ -117,6 +121,7 @@ pub const Conn = struct {
         c.client = .other;
         c.priority = false;
         c.clearAblation();
+        c.mongrel_kv = null;
         tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);
         c.read_state = stream.reader(io, &c.read_buf);
@@ -155,6 +160,7 @@ pub const Conn = struct {
         c.client = instr.Client.fromUserAgent(findHeaderValue(headers, "user-agent"));
         c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsLoopback(c) else false;
         c.clearAblation();
+        c.clearMongrelKv();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
         c.cache_group = if (findHeaderValue(headers, "x-cache-group")) |v| cacheGroupTag(v) else 0;
@@ -187,7 +193,7 @@ pub const Conn = struct {
     /// conversation for export, the group partitions what KV may be restored.
     pub fn cacheGroupTag(key: []const u8) u64 {
         if (key.len == 0) return 0;
-        const h = std.hash.Wyhash.hash(0x6361_6368_6567_7270, key);
+        const h = mongrelkv_sec.hashEscapedStandardCacheSalt(0x6361_6368_6567_7270, key);
         return if (h == 0) 1 else h;
     }
 
@@ -202,6 +208,18 @@ pub const Conn = struct {
         c.ablation_key = null;
         c.ablation = null;
         c.ablation_header_len = 0;
+    }
+
+    pub fn clearMongrelKv(c: *Conn) void {
+        if (c.mongrel_kv) |p| p.deinit();
+        c.mongrel_kv = null;
+    }
+
+    /// Transfer ownership of the staged MongrelKV request into `SubmitParams` / `Slot`.
+    pub fn takeMongrelKv(c: *Conn) ?*MongrelKvPrepared {
+        const p = c.mongrel_kv;
+        c.mongrel_kv = null;
+        return p;
     }
 
     /// The `X-Ablation` line of this request's response heads.

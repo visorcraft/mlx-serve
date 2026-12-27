@@ -19,6 +19,48 @@ pub fn addImageVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addIncludePath(b.path("lib"));
 }
 
+var mongrelkv_include_cached: ?std.Build.LazyPath = null;
+
+/// Resolve the directory containing the canonical single-header `mongrelkv.h`
+/// (`-Dmongrelkv-include=<dir>` > `MONGRELKV_INCLUDE_DIR` > sibling `../mongrelkv/c`).
+pub fn mongrelKvIncludePath(b: *std.Build) std.Build.LazyPath {
+    if (mongrelkv_include_cached) |p| return p;
+    const resolved: std.Build.LazyPath = if (b.option([]const u8, "mongrelkv-include", "Directory containing canonical mongrelkv.h")) |dir|
+        .{ .cwd_relative = dir }
+    else if (b.graph.environ_map.get("MONGRELKV_INCLUDE_DIR")) |dir|
+        if (dir.len > 0) .{ .cwd_relative = b.dupe(dir) } else b.path("../mongrelkv/c")
+    else
+        b.path("../mongrelkv/c");
+    mongrelkv_include_cached = resolved;
+    return resolved;
+}
+
+/// Single-header MongrelKV C11 implementation unit (zero duplicated wire codec).
+pub fn addMongrelKvSources(b: *std.Build, mod: *std.Build.Module) void {
+    const inc = mongrelKvIncludePath(b);
+    mod.addIncludePath(inc);
+    mod.addCSourceFile(.{
+        .file = b.path("lib/mongrelkv_impl.c"),
+        .flags = &.{ "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    if (mod.resolved_target) |t| {
+        if (t.result.os.tag == .linux) {
+            mod.linkSystemLibrary("m", .{ .use_pkg_config = .no });
+        }
+    }
+}
+
+/// Translated Zig C ABI module generated directly from canonical `mongrelkv.h` (zero duplicated codec/ABI).
+pub fn mongrelKvCModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const tc = b.addTranslateC(.{
+        .root_source_file = mongrelKvIncludePath(b).path(b, "mongrelkv.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    return tc.createModule();
+}
+
 /// xatlas UV unwrapping + FQMS decimation (MIT, vendored) with C shims for Hunyuan3D texture paint (`src/sdk/mesh/uvwrap.zig`).
 pub fn addMeshVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addCSourceFile(.{ .file = b.path("lib/xatlas/xatlas.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
@@ -53,11 +95,13 @@ pub const Embedded = struct {
 pub const CModules = struct {
     stb: *std.Build.Module,
     webp: *std.Build.Module,
+    mongrelkv_c: *std.Build.Module,
 
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) CModules {
         return .{
             .stb = b.createModule(.{ .root_source_file = b.path("src/ffi/stb.zig"), .target = target, .optimize = optimize }),
             .webp = webpModule(b, target, optimize),
+            .mongrelkv_c = mongrelKvCModule(b, target, optimize),
         };
     }
 };

@@ -38,6 +38,15 @@ pub fn slotFailure(slot: *Stream) anyerror {
         context_refusal = if (slot.refused_bill) |b| .{ .tokens = b[0], .ctx = b[1] } else .{ .tokens = slot.prompt_len, .ctx = 0 };
         return error.PromptPastServedContext;
     }
+    if (slot.errorNameIs("MongrelKvToctouMismatch") or
+        slot.errorNameIs("MongrelKvNonFinite") or
+        slot.errorNameIs("MongrelKvGeometryMismatch") or
+        slot.errorNameIs("MongrelKvUnsupportedArchitecture") or
+        slot.errorNameIs("MongrelKvUnsupportedPosOffset") or
+        slot.errorNameIs("MongrelKvPromptTooShort"))
+    {
+        return error.MongrelKvInvalid;
+    }
     if (slot.errorIsMemory()) return error.GenerationOutOfMemory;
     if (slot.errorNameIs("DistWorkerLeft")) return error.DistWorkerLeft;
     return error.GenerationFailed;
@@ -161,6 +170,13 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .openai_type = "invalid_request_error",
             .anthropic_type = "invalid_request_error",
             .message = contextOverflowMessage(buf, context_refusal.tokens, context_refusal.ctx),
+        },
+        error.MongrelKvInvalid => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "MongrelKV page hydration failed validation or integrity check",
         },
         error.GenerationFailed => .{
             .status_line = "500 Internal Server Error",

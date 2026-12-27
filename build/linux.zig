@@ -20,7 +20,16 @@ const plugins = @import("plugins.zig");
 /// `install`, `run`, `test`, `units`.
 pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, units: bool, plugin_names: []const []const u8) void {
     const windows = target.result.os.tag == .windows;
-    if (!windows) verifyMlxStageLinux(b);
+    if (!windows) {
+        if (missingLinuxStageMessage(b)) |msg| {
+            const fail = b.addFail(msg);
+            b.getInstallStep().dependOn(&fail.step);
+            b.step("run", "Run mlx-serve").dependOn(&fail.step);
+            b.step("test", "Run unit tests").dependOn(&fail.step);
+            b.step("units", "Compile every unit (-Dunits: host, engine, plugin groups) without linking").dependOn(&fail.step);
+            return;
+        }
+    }
     // CI passes -Dstrip: without debug info LLVM has less to emit, and the PR gate's binary is never shipped.
     const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from the mlx-serve executable");
 
@@ -64,12 +73,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
                 .{ .name = "agent_skills", .module = embedded.agent_skills },
                 .{ .name = "stb", .module = c_modules.stb },
                 .{ .name = "webp", .module = c_modules.webp },
+                .{ .name = "mongrelkv_c", .module = c_modules.mongrelkv_c },
             },
         });
 
         // Resolve imports through this compile root, including tests whose Zig root is the runner.
         mod.addImport("server_root", mod);
         libs.addVendoredSources(b, mod);
+        libs.addMongrelKvSources(b, mod);
 
         // ANE offload C ABI → unavailable stubs on Linux (src/ane_stub.c); ane.zig
         // compiles unchanged and gates itself off via available() == false.
@@ -204,9 +215,10 @@ fn unitModule(
     return m;
 }
 
-/// Linux counterpart of verifyMlxStage: fail loudly when scripts/
-/// build-mlx-linux.sh has not staged the Linux mlx/mlx-c pair.
-fn verifyMlxStageLinux(b: *std.Build) void {
+/// Linux counterpart of verifyMlxStage: return a clear failure message when
+/// lib/mlx or lib/llama has not been staged, letting hermetic steps like
+/// `mongrelkv-test`, `preview-test`, and `lint` still run without MLX.
+fn missingLinuxStageMessage(b: *std.Build) ?[]const u8 {
     const root = config.buildRootHandle(b);
     const stage_ok = blk: {
         root.access(b.graph.io, "lib/mlx/lib/libmlxc.so", .{}) catch break :blk false;
@@ -215,20 +227,14 @@ fn verifyMlxStageLinux(b: *std.Build) void {
         break :blk true;
     };
     if (!stage_ok) {
-        std.debug.print(
-            "\n[mlx-serve] lib/mlx is not staged for Linux. Build it with:\n" ++
-                "  git submodule update --init lib/mlxc-src && MLX_SOURCE=<staged Linux mlx tree> ./scripts/build-mlx-linux.sh\n\n",
-            .{},
-        );
-        std.process.exit(1);
+        return "[mlx-serve] lib/mlx is not staged for Linux. Build it with:\n  git submodule update --init lib/mlxc-src && MLX_SOURCE=<staged Linux mlx tree> ./scripts/build-mlx-linux.sh";
     }
-    // The embedded engine (llama.cpp's CUDA release).
     for ([_][2][]const u8{
         .{ "lib/llama/lib/libllama.so", "./scripts/fetch-llama.sh" },
     }) |stage| {
         root.access(b.graph.io, stage[0], .{}) catch {
-            std.debug.print("\n[mlx-serve] {s} is not staged. Run:\n  {s}\n\n", .{ stage[0], stage[1] });
-            std.process.exit(1);
+            return b.fmt("[mlx-serve] {s} is not staged. Run:\n  {s}", .{ stage[0], stage[1] });
         };
     }
+    return null;
 }

@@ -75,6 +75,9 @@ pub var g_strict_model_ids: bool = false;
 /// `--ablation-profiles` + `--ablation-key-file` (`api/ablation.zig`), set once before serving; null = off.
 pub var g_ablation: ?@import("../api/ablation.zig").Set = null;
 
+/// `--enable-mongrel-kv-dir` + security policy (`api/mongrelkv.zig`), set once before serving; null = off.
+pub var g_mongrel_kv: ?@import("../api/mongrelkv.zig").LaunchConfig = null;
+
 /// `--cache-transfer` / `--cache-transfer-key-file` (`http/auth.zig`), set once before serving; disabled by default.
 pub var g_cache_transfer: @import("auth.zig").CacheTransferConfig = .disabled;
 
