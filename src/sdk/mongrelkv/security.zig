@@ -60,6 +60,10 @@ pub const ManifestInfo = struct {
     tokenizer_fingerprint: ?[]const u8 = null,
     adapter_fingerprint: ?[]const u8 = null,
     prefix_token_sha256: ?[]const u8 = null,
+    family: ?[]const u8 = null,
+    representation_kind: ?[]const u8 = null,
+    n_pos: ?u32 = null,
+    tmax: ?u32 = null,
     captured_token_origin: u32 = 0,
     enable_thinking: ?bool = null,
     base_fingerprint: ?BaseFingerprint = null,
@@ -338,10 +342,21 @@ pub fn readBaseFingerprintFromDir(allocator: std.mem.Allocator, dir: []const u8)
 }
 
 /// Strictly parse manifest JSON bytes according to `spec/SECURITY.md`.
+/// Enforces the canonical 42-key closed Mindfall `MemoryPageManifest` schema and rejects
+/// duplicate JSON keys, unknown top-level/nested fields, and non-conforming types via `mk_manifest_parse`.
 pub fn parseManifestJson(allocator: std.mem.Allocator, json_bytes: []const u8) SecurityError!struct {
     parsed: std.json.Parsed(std.json.Value),
     info: ManifestInfo,
 } {
+    if (json_bytes.len == 0 or json_bytes.len > MAX_MANIFEST_BYTES) return error.InvalidManifestJson;
+    var c_man: mk.mk_manifest_t = undefined;
+    const c_st = mk.mk_manifest_parse(json_bytes.ptr, json_bytes.len, &c_man);
+    if (c_st != mk.MK_OK) return error.InvalidManifestJson;
+    defer mk.mk_manifest_free(&c_man);
+    if (c_man.has_enable_thinking != 0 and c_man.enable_thinking != 0) {
+        return error.EnableThinkingForbidden;
+    }
+
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return error.InvalidManifestJson;
     errdefer parsed.deinit();
     if (parsed.value != .object) return error.InvalidManifestJson;
@@ -404,6 +419,32 @@ pub fn parseManifestJson(allocator: std.mem.Allocator, json_bytes: []const u8) S
         .string => |s| info.prefix_token_sha256 = s,
         else => return error.InvalidManifestJson,
     };
+    if (obj.get("family")) |v| switch (v) {
+        .null => {},
+        .string => |s| info.family = s,
+        else => return error.InvalidManifestJson,
+    };
+    if (obj.get("representation_kind")) |v| switch (v) {
+        .null => {},
+        .string => |s| info.representation_kind = s,
+        else => return error.InvalidManifestJson,
+    };
+    if (obj.get("n_pos")) |v| switch (v) {
+        .null => {},
+        .integer => |i| {
+            if (i < 0 or i > std.math.maxInt(u32)) return error.InvalidManifestJson;
+            info.n_pos = @intCast(i);
+        },
+        else => return error.InvalidManifestJson,
+    };
+    if (obj.get("tmax")) |v| switch (v) {
+        .null => {},
+        .integer => |i| {
+            if (i < 0 or i > std.math.maxInt(u32)) return error.InvalidManifestJson;
+            info.tmax = @intCast(i);
+        },
+        else => return error.InvalidManifestJson,
+    };
     if (obj.get("captured_token_origin")) |v| switch (v) {
         .null => {},
         .integer => |i| {
@@ -458,7 +499,34 @@ pub fn verifyPageAndManifest(
     const needs_base_prov = policy.require_base_fingerprint or policy.expected_base_fingerprint != null or policy.expected_is_oscar_rv_folded != null;
     const needs_hybrid_fp = policy.expected_model_fingerprint != null or policy.expected_tokenizer_fingerprint != null or
         policy.expected_adapter_fingerprint != null or policy.expected_prefix_token_sha256 != null;
-    const needs_manifest = policy.require_manifest or policy.hmac_key != null or needs_sys_prov or needs_base_prov or needs_hybrid_fp;
+
+    // Optional binary hybrid envelope verification & envelope<->manifest cross-check (`spec/SECURITY.md` §2).
+    const page_fmt = mk.mk_detect_format(page_bytes.ptr, page_bytes.len);
+    const is_hybrid_page = (page_fmt == mk.MK_FORMAT_MHSP or page_fmt == mk.MK_FORMAT_CHSP);
+    var hyb_env: mk.mk_hybrid_envelope_t = undefined;
+    var have_hyb_env = false;
+    if (is_hybrid_page and (manifest_json != null or needs_hybrid_fp)) {
+        if (mk.mk_hybrid_envelope_decode(page_bytes.ptr, page_bytes.len, &hyb_env) != mk.MK_OK) {
+            return error.HybridFingerprintMismatch;
+        }
+        have_hyb_env = true;
+        if (policy.expected_model_fingerprint) |exp| {
+            const env_hex = encodeDigestHex32(&hyb_env.model_fingerprint);
+            if (!try ctEqHex32(&env_hex, exp)) return error.HybridFingerprintMismatch;
+        }
+        if (policy.expected_tokenizer_fingerprint) |exp| {
+            const env_hex = encodeDigestHex32(&hyb_env.tokenizer_fingerprint);
+            if (!try ctEqHex32(&env_hex, exp)) return error.HybridFingerprintMismatch;
+        }
+        if (policy.expected_adapter_fingerprint) |exp| {
+            const env_hex = encodeDigestHex32(&hyb_env.adapter_fingerprint);
+            if (!try ctEqHex32(&env_hex, exp)) return error.HybridFingerprintMismatch;
+        }
+        if (policy.expected_prefix_token_sha256) |exp| {
+            const env_hex = encodeDigestHex32(&hyb_env.prefix_token_sha256);
+            if (!try ctEqHex32(&env_hex, exp)) return error.HybridFingerprintMismatch;
+        }
+    }
 
     var out: VerifiedPage = .{
         .bytes = page_bytes,
@@ -467,7 +535,8 @@ pub fn verifyPageAndManifest(
     };
 
     const mjson = manifest_json orelse {
-        if (needs_manifest) return error.MissingManifestProvenance;
+        const need_man_only = policy.require_manifest or policy.hmac_key != null or needs_sys_prov or needs_base_prov or (!have_hyb_env and needs_hybrid_fp);
+        if (need_man_only) return error.MissingManifestProvenance;
         return out;
     };
 
@@ -484,6 +553,53 @@ pub fn verifyPageAndManifest(
     const info = mp.info;
     out.has_manifest = true;
     out.captured_token_origin = info.captured_token_origin;
+
+    // Cross-check manifest fields against binary format & hybrid envelope (`spec/SECURITY.md` §2).
+    if (page_fmt == mk.MK_FORMAT_MKKV) {
+        if (info.representation_kind) |rk| {
+            if (rk.len > 0 and !std.mem.eql(u8, rk, "mongrel_kv")) {
+                return error.InvalidManifestJson;
+            }
+        }
+    } else if (have_hyb_env) {
+        if (info.captured_token_origin != 0) return error.InvalidManifestJson;
+        const exp_family = if (page_fmt == mk.MK_FORMAT_MHSP) "qwen4" else "cascade";
+        const exp_rep = if (page_fmt == mk.MK_FORMAT_MHSP) "qwen4_hybrid_state" else "cascade_hybrid_state";
+        if (info.family) |fam| {
+            if (!std.mem.eql(u8, fam, exp_family)) return error.HybridFingerprintMismatch;
+        }
+        if (info.representation_kind) |rk| {
+            if (rk.len > 0 and !std.mem.eql(u8, rk, exp_rep)) return error.HybridFingerprintMismatch;
+        }
+        if (info.n_pos) |m_npos| {
+            if (m_npos != hyb_env.n_pos) return error.HybridFingerprintMismatch;
+        }
+        if (info.tmax) |m_tmax| {
+            if (m_tmax != hyb_env.tmax) return error.HybridFingerprintMismatch;
+        }
+        if (info.model_fingerprint) |mf| {
+            if (mf.len > 0) {
+                const env_hex = encodeDigestHex32(&hyb_env.model_fingerprint);
+                if (!try ctEqHex32(&env_hex, mf)) return error.HybridFingerprintMismatch;
+            }
+        }
+        if (info.tokenizer_fingerprint) |tf| {
+            if (tf.len > 0) {
+                const env_hex = encodeDigestHex32(&hyb_env.tokenizer_fingerprint);
+                if (!try ctEqHex32(&env_hex, tf)) return error.HybridFingerprintMismatch;
+            }
+        }
+        if (info.adapter_fingerprint) |af| {
+            if (af.len > 0) {
+                const env_hex = encodeDigestHex32(&hyb_env.adapter_fingerprint);
+                if (!try ctEqHex32(&env_hex, af)) return error.HybridFingerprintMismatch;
+            }
+        }
+        if (info.prefix_token_sha256) |pt| {
+            const env_hex = encodeDigestHex32(&hyb_env.prefix_token_sha256);
+            if (!try ctEqHex32(&env_hex, pt)) return error.HybridFingerprintMismatch;
+        }
+    }
 
     // Combined `.raw` + latent checksum enforcement (`spec/SECURITY.md` §1.1).
     // When HMAC authentication is enabled, `.raw` sidecar binding (`content_hash` + `checksum`) is mandatory
@@ -554,6 +670,28 @@ pub fn verifyPageAndManifest(
     }
 
     return out;
+}
+
+fn encodeDigestHex32(digest: *const [32]u8) [64]u8 {
+    var hex_buf: [65]u8 = undefined;
+    mk.mk_hex_encode(digest, 32, &hex_buf);
+    var out: [64]u8 = undefined;
+    @memcpy(&out, hex_buf[0..64]);
+    return out;
+}
+
+fn sha256UpdateTrimmedLower(ctx: *mk.mk_sha256_ctx_t, raw: []const u8) void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    var lower_buf: [64]u8 = undefined;
+    if (trimmed.len <= lower_buf.len) {
+        for (trimmed, 0..) |ch, idx| lower_buf[idx] = std.ascii.toLower(ch);
+        if (trimmed.len > 0) mk.mk_sha256_update(ctx, &lower_buf, trimmed.len);
+    } else {
+        for (trimmed) |ch| {
+            const lc = [_]u8{std.ascii.toLower(ch)};
+            mk.mk_sha256_update(ctx, &lc, 1);
+        }
+    }
 }
 
 fn ctEqBytes(a: []const u8, b: []const u8) bool {
@@ -666,22 +804,12 @@ pub fn computePrefixCacheIsolationSalt(
     std.mem.writeInt(u32, &off_le, pos_offset, .little);
     mk.mk_sha256_update(&ctx, &off_le, 4);
     mk.mk_sha256_update(&ctx, &nul, 1);
-    if (system_prompt_sha256) |s| if (s.len > 0) mk.mk_sha256_update(&ctx, s.ptr, s.len);
+    if (system_prompt_sha256) |s| sha256UpdateTrimmedLower(&ctx, s);
     mk.mk_sha256_update(&ctx, &nul, 1);
-    if (base_fingerprint) |b| if (b.len > 0) mk.mk_sha256_update(&ctx, b.ptr, b.len);
+    if (base_fingerprint) |b| sha256UpdateTrimmedLower(&ctx, b);
     for (page_sha256s) |sha| {
         mk.mk_sha256_update(&ctx, &nul, 1);
-        const trimmed = std.mem.trim(u8, sha, " \t\r\n");
-        var lower_buf: [64]u8 = undefined;
-        if (trimmed.len <= lower_buf.len) {
-            for (trimmed, 0..) |ch, idx| lower_buf[idx] = std.ascii.toLower(ch);
-            mk.mk_sha256_update(&ctx, &lower_buf, trimmed.len);
-        } else {
-            for (trimmed) |ch| {
-                const lc = [_]u8{std.ascii.toLower(ch)};
-                mk.mk_sha256_update(&ctx, &lc, 1);
-            }
-        }
+        sha256UpdateTrimmedLower(&ctx, sha);
     }
     var digest: [32]u8 = undefined;
     mk.mk_sha256_final(&ctx, &digest);

@@ -422,19 +422,64 @@ test "mongrelkv conformance: golden HMAC, bound provenance bundle, and all 5 neg
         .expected_prefix_token_sha256 = bb.get("expected_page_sha256").?.string,
     }));
 
-    // 7. Strict boolean checks: string "false" for is_oscar_rv_folded or enable_thinking MUST fail closed.
+    // 7. Strict closed-schema & boolean checks (unknown/duplicate keys, string "false", enable_thinking: true).
+    const canonical_base =
+        "\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[0,0]," ++
+        "\"policy_generation\":0,\"transaction_generation\":0,\"valid_from_ts\":0,\"valid_to_ts\":0," ++
+        "\"content_hash\":\"\",\"source_byte_ranges\":[],\"tokenizer_fingerprint\":\"\",\"token_ids\":[]," ++
+        "\"byte_token_map\":[],\"embedder_fingerprint\":\"\",\"representation_kind\":\"\",\"model_fingerprint\":\"\"," ++
+        "\"adapter_fingerprint\":null,\"layer_set\":[],\"shape\":[],\"dtype\":\"\",\"quantization\":\"\"," ++
+        "\"position_contract\":\"\",\"payload_reference\":\"\",\"checksum\":\"\"";
     try testing.expectError(
-        error.InvalidBaseFingerprint,
-        security.parseManifestJson(a, "{\"base_fingerprint\":{\"schema\":\"mindfall.base_vo_fingerprint.v2\",\"is_oscar_rv_folded\":\"false\"}}"),
+        error.InvalidManifestJson,
+        security.parseManifestJson(a, "{" ++ canonical_base ++ ",\"base_fingerprint\":{\"schema\":\"mindfall.base_vo_fingerprint.v2\",\"is_oscar_rv_folded\":\"false\"}}"),
+    );
+    try testing.expectError(
+        error.InvalidManifestJson,
+        security.parseManifestJson(a, "{" ++ canonical_base ++ ",\"enable_thinking\":\"false\"}"),
     );
     try testing.expectError(
         error.EnableThinkingForbidden,
-        security.parseManifestJson(a, "{\"enable_thinking\":\"false\"}"),
+        security.parseManifestJson(a, "{" ++ canonical_base ++ ",\"enable_thinking\":true}"),
     );
-    try testing.expectError(
-        error.EnableThinkingForbidden,
-        security.parseManifestJson(a, "{\"enable_thinking\":true}"),
-    );
+
+    // 8. Official Pass 2 negative security fixtures: pretty golden HMAC, unknown field, duplicate key, and unbound HMAC.
+    const pretty_json = try readLocalFile(a, dir, "security/golden_manifest_pretty.json");
+    defer a.free(pretty_json);
+    try security.verifyManifestHmac(pretty_json, "mindfall-hmac-golden-key");
+
+    const unknown_json = try readLocalFile(a, dir, "security/unknown_field_manifest.json");
+    defer a.free(unknown_json);
+    try testing.expectError(error.InvalidManifestJson, security.parseManifestJson(a, unknown_json));
+    try testing.expectError(error.InvalidManifestJson, security.verifyPageAndManifest(a, raw_copy, unknown_json, null, .{}));
+
+    const dup_json = try readLocalFile(a, dir, "security/duplicate_key_manifest.json");
+    defer a.free(dup_json);
+    try testing.expectError(error.InvalidManifestJson, security.parseManifestJson(a, dup_json));
+    try testing.expectError(error.InvalidManifestJson, security.verifyPageAndManifest(a, raw_copy, dup_json, null, .{}));
+
+    const unbound_json = try readLocalFile(a, dir, "security/unbound_hmac_manifest.json");
+    defer a.free(unbound_json);
+    const bound_raw = try readLocalFile(a, dir, "security/bound_page.raw");
+    defer a.free(bound_raw);
+    try testing.expectError(error.CombinedChecksumMismatch, security.verifyPageAndManifest(a, raw_copy, unbound_json, bound_raw, .{
+        .hmac_key = "mongrelkv-conformance-bundle-key",
+    }));
+
+    // 9. Hybrid MHSP envelope<->manifest cross-check (family, representation_kind, n_pos, tmax, captured_token_origin).
+    const mhsp_bytes = try readLocalFile(a, dir, "positive/mhsp_v2_int8_g32.mhsp");
+    defer a.free(mhsp_bytes);
+    const bad_mhsp_manifests = [_][]const u8{
+        "{" ++ canonical_base ++ ",\"family\":\"cascade\"}",
+        "{" ++ canonical_base ++ ",\"n_pos\":999}",
+        "{" ++ canonical_base ++ ",\"tmax\":999999}",
+        "{" ++ canonical_base ++ ",\"captured_token_origin\":4}",
+        "{" ++ canonical_base ++ ",\"prefix_token_sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}",
+    };
+    for (bad_mhsp_manifests, 0..) |bm, idx| {
+        const exp_err = if (idx == 3) error.InvalidManifestJson else error.HybridFingerprintMismatch;
+        try testing.expectError(exp_err, security.verifyPageAndManifest(a, mhsp_bytes, bm, null, .{}));
+    }
 }
 
 test "mongrelkv security: confined POSIX loader rejects empty allowlist, traversal, NUL, symlinks, and FIFOs" {
@@ -1264,8 +1309,13 @@ test "mongrelkv security & geometry hardening: capabilities, full-global/all-or-
             "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking_budget_tokens\":256}",
             "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"preserve_thinking\":true}",
             "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":\"not-an-object\"}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"effort_name\":\"high\"}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking_mode\":\"enabled\"}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning_budget_tokens\":256}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"output_config\":{\"thinking\":{\"type\":\"enabled\"}}}",
             "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"thinking\":true}}",
             "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"reasoning\":true}}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"thinking_mode\":\"enabled\"}}",
         };
         for (bypasses) |body| {
             const p = try std.json.parseFromSlice(std.json.Value, a, body, .{});
@@ -1275,6 +1325,19 @@ test "mongrelkv security & geometry hardening: capabilities, full-global/all-or-
             try testing.expectEqual(@as(u32, 400), rej.code);
             try testing.expect(prep == null);
         }
+
+        // Responses API: instructions + input developer/system items with input_text blocks combine cleanly.
+        const resp_p = try std.json.parseFromSlice(std.json.Value, a, "{\"instructions\":\"Top rule\",\"input\":[{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"Inner rule\"}]},{\"role\":\"user\",\"content\":\"hi\"}]}", .{});
+        defer resp_p.deinit();
+        const extracted_sys = try mongrelkv.request.extractEffectiveSystemPrompt(a, resp_p.value.object);
+        defer a.free(extracted_sys);
+        try testing.expectEqualStrings("Top rule\nInner rule", extracted_sys);
+
+        // Prefix-cache salt normalizes uppercase/whitespace system_prompt_sha256 & base_fingerprint identically to mk_derive_cache_salt.
+        const pages = [_][]const u8{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
+        const s_norm = security.computePrefixCacheIsolationSalt("t1", &pages, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", 4);
+        const s_upper = security.computePrefixCacheIsolationSalt("t1", &pages, " BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB ", " CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC ", 4);
+        try testing.expectEqualStrings(&s_norm, &s_upper);
     }
 
     // 7. Asymmetric per-layer `n_kv_heads` (e.g. Gemma 4 26B/31B sliding=8, global=2) & per-layer NoPE (`rope_style=.none`).

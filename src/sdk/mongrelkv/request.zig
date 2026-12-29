@@ -56,7 +56,8 @@ pub fn hasAnyField(root: std.json.ObjectMap) bool {
         root.get("mongrel_kv_manifest_json") != null;
 }
 
-/// Extract the effective system prompt text from OpenAI `messages`, Anthropic `system`, or Responses `instructions`.
+/// Extract the effective system prompt text from OpenAI `messages`, Anthropic `system`,
+/// or Responses `instructions` + `input` (`system`/`developer` items).
 /// Fails closed with `error.MalformedSystemPrompt` on any non-text or malformed system prompt content block so
 /// multimodal/malformed blocks can never silently hash as empty or partial text.
 pub fn extractEffectiveSystemPrompt(allocator: std.mem.Allocator, root: std.json.ObjectMap) error{ MalformedSystemPrompt, OutOfMemory }![]u8 {
@@ -65,22 +66,36 @@ pub fn extractEffectiveSystemPrompt(allocator: std.mem.Allocator, root: std.json
 
     if (root.get("system")) |sv| {
         try appendTextValue(allocator, &out, sv);
-    } else if (root.get("instructions")) |iv| {
-        try appendTextValue(allocator, &out, iv);
-    } else if (root.get("messages")) |mv| {
-        if (mv != .array) return error.MalformedSystemPrompt;
-        for (mv.array.items) |item| {
-            if (item != .object) continue;
-            const role = item.object.get("role") orelse continue;
-            if (role != .string) continue;
-            if (!std.mem.eql(u8, role.string, "system") and !std.mem.eql(u8, role.string, "developer")) continue;
-            const cv = item.object.get("content") orelse continue;
-            if (cv == .null) continue;
+    }
+    if (root.get("instructions")) |iv| {
+        if (iv != .null) {
             if (out.items.len > 0) try out.append(allocator, '\n');
-            try appendTextValue(allocator, &out, cv);
+            try appendTextValue(allocator, &out, iv);
+        }
+    }
+    if (root.get("messages")) |mv| {
+        if (mv != .array) return error.MalformedSystemPrompt;
+        try appendRoleMessages(allocator, &out, mv.array.items);
+    }
+    if (root.get("input")) |inv| {
+        if (inv == .array) {
+            try appendRoleMessages(allocator, &out, inv.array.items);
         }
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn appendRoleMessages(allocator: std.mem.Allocator, out: *std.ArrayList(u8), items: []const std.json.Value) error{ MalformedSystemPrompt, OutOfMemory }!void {
+    for (items) |item| {
+        if (item != .object) continue;
+        const role = item.object.get("role") orelse continue;
+        if (role != .string) continue;
+        if (!std.mem.eql(u8, role.string, "system") and !std.mem.eql(u8, role.string, "developer")) continue;
+        const cv = item.object.get("content") orelse continue;
+        if (cv == .null) continue;
+        if (out.items.len > 0) try out.append(allocator, '\n');
+        try appendTextValue(allocator, out, cv);
+    }
 }
 
 fn appendTextValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) error{ MalformedSystemPrompt, OutOfMemory }!void {
@@ -93,7 +108,7 @@ fn appendTextValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v: std
                 if (part != .object) return error.MalformedSystemPrompt;
                 const pt = part.object.get("type") orelse return error.MalformedSystemPrompt;
                 const tv = part.object.get("text") orelse return error.MalformedSystemPrompt;
-                if (pt != .string or !std.mem.eql(u8, pt.string, "text") or tv != .string) {
+                if (pt != .string or (!std.mem.eql(u8, pt.string, "text") and !std.mem.eql(u8, pt.string, "input_text")) or tv != .string) {
                     return error.MalformedSystemPrompt;
                 }
                 if (n > 0) try out.append(allocator, '\n');
@@ -110,8 +125,13 @@ fn isDisabledEffortString(s: []const u8) bool {
     return std.ascii.eqlIgnoreCase(t, "none") or std.ascii.eqlIgnoreCase(t, "off");
 }
 
+fn isDisabledThinkingModeString(s: []const u8) bool {
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(t, "disabled") or std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "none");
+}
+
 fn rejectThinkingAndReasoningControls(root: std.json.ObjectMap) ?Rejection {
-    // 1. Top-level `enable_thinking` and `preserve_thinking`
+    // 1. Top-level `enable_thinking`, `preserve_thinking`, and `thinking_mode`
     if (root.get("enable_thinking")) |et| switch (et) {
         .null => {},
         .bool => |b| if (b) return .{ .msg = "'enable_thinking' must be false when hydrating a MongrelKV page" },
@@ -122,9 +142,16 @@ fn rejectThinkingAndReasoningControls(root: std.json.ObjectMap) ?Rejection {
         .bool => |b| if (b) return .{ .msg = "'preserve_thinking' must be false when hydrating a MongrelKV page" },
         else => return .{ .msg = "'preserve_thinking' must be boolean false when hydrating a MongrelKV page" },
     };
+    if (root.get("thinking_mode")) |tm| switch (tm) {
+        .null => {},
+        .bool => |b| if (b) return .{ .msg = "'thinking_mode' must be disabled when hydrating a MongrelKV page" },
+        .string => |s| if (!isDisabledThinkingModeString(s))
+            return .{ .msg = "'thinking_mode' must be disabled when hydrating a MongrelKV page" },
+        else => return .{ .msg = "'thinking_mode' must be disabled when hydrating a MongrelKV page" },
+    };
 
     // 2. Top-level effort & budget controls
-    const effort_keys = [_][]const u8{ "reasoning_effort", "effort" };
+    const effort_keys = [_][]const u8{ "reasoning_effort", "effort", "effort_name" };
     for (effort_keys) |k| {
         if (root.get(k)) |v| switch (v) {
             .null => {},
@@ -136,6 +163,7 @@ fn rejectThinkingAndReasoningControls(root: std.json.ObjectMap) ?Rejection {
     const budget_keys = [_][]const u8{
         "reasoning_max_tokens",
         "reasoning_budget",
+        "reasoning_budget_tokens",
         "thinking_budget",
         "thinking_token_budget",
         "thinking_budget_tokens",
@@ -161,6 +189,13 @@ fn rejectThinkingAndReasoningControls(root: std.json.ObjectMap) ?Rejection {
                 .null => {},
                 .bool => |b| if (b) return .{ .msg = "'chat_template_kwargs.preserve_thinking' must be false when hydrating a MongrelKV page" },
                 else => return .{ .msg = "'chat_template_kwargs.preserve_thinking' must be boolean false when hydrating a MongrelKV page" },
+            };
+            if (obj.get("thinking_mode")) |tm| switch (tm) {
+                .null => {},
+                .bool => |b| if (b) return .{ .msg = "'chat_template_kwargs.thinking_mode' must be disabled with MongrelKV" },
+                .string => |s| if (!isDisabledThinkingModeString(s))
+                    return .{ .msg = "'chat_template_kwargs.thinking_mode' must be disabled with MongrelKV" },
+                else => return .{ .msg = "'chat_template_kwargs.thinking_mode' must be disabled with MongrelKV" },
             };
             for (effort_keys) |k| {
                 if (obj.get(k)) |v| switch (v) {
@@ -232,7 +267,7 @@ fn rejectThinkingAndReasoningControls(root: std.json.ObjectMap) ?Rejection {
         else => return .{ .msg = "'reasoning' must be disabled when hydrating a MongrelKV page" },
     };
 
-    // 6. Anthropic `output_config.effort` / `output_config.thinking`
+    // 6. Anthropic `output_config.effort` / `output_config.thinking` / `output_config.budget_tokens`
     if (root.get("output_config")) |ocv| switch (ocv) {
         .null => {},
         .object => |obj| {
@@ -242,6 +277,23 @@ fn rejectThinkingAndReasoningControls(root: std.json.ObjectMap) ?Rejection {
                     return .{ .msg = "'output_config.effort' must be disabled when hydrating a MongrelKV page" },
                 else => return .{ .msg = "'output_config.effort' must be disabled when hydrating a MongrelKV page" },
             };
+            if (obj.get("thinking")) |ot| switch (ot) {
+                .null => {},
+                .bool => |b| if (b) return .{ .msg = "'output_config.thinking' must be disabled when hydrating a MongrelKV page" },
+                .object => |tobj| {
+                    const tt = tobj.get("type") orelse return .{ .msg = "'output_config.thinking' must set type=\"disabled\"" };
+                    if (tt != .string or !std.ascii.eqlIgnoreCase(std.mem.trim(u8, tt.string, " \t\r\n"), "disabled")) {
+                        return .{ .msg = "'output_config.thinking' must be disabled when hydrating a MongrelKV page" };
+                    }
+                    if (tobj.get("budget_tokens")) |bt| {
+                        if (bt != .null) return .{ .msg = "'output_config.thinking.budget_tokens' is forbidden with MongrelKV" };
+                    }
+                },
+                else => return .{ .msg = "'output_config.thinking' must be disabled when hydrating a MongrelKV page" },
+            };
+            if (obj.get("budget_tokens")) |bt| {
+                if (bt != .null) return .{ .msg = "'output_config.budget_tokens' is forbidden when hydrating a MongrelKV page" };
+            }
         },
         else => {},
     };
