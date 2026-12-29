@@ -581,11 +581,19 @@ pub fn submitNow(self: *Scheduler, params: SubmitParams) !*Slot {
     self.queue_mu.lockUncancelable(self.io);
     const full = self.in_flight >= self.queue_cap;
     self.queue_mu.unlock(self.io);
-    if (full) return error.QueueFull;
+    if (full) {
+        if (params.mongrel_kv) |p| p.deinit();
+        return error.QueueFull;
+    }
     return submitWaiting(self, params, false);
 }
 
 fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
+    // Take temporary ownership of `params.mongrel_kv` until `Slot.init` adopts it,
+    // preventing leaks on every early validation/engine refusal path below.
+    var unowned_mk = params.mongrel_kv;
+    errdefer if (unowned_mk) |p| p.deinit();
+
     // Construct the slot up front so we don't hold the queue mutex
     // through any allocation. Per-request `kv_quant_config` override (Wave
     // 1.A) wins over the process-level default carried on the scheduler.
@@ -607,9 +615,10 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     // Every decode path reads the prompt's last token; `""` on a BOS-less vocab encodes to none.
     if (params.prompt_ids.len == 0) return error.EmptyPrompt;
     const eff_kv_quant = params.kv_quant_config orelse slot_config.kv_quant_override orelse self.kv_quant_config;
+    unowned_mk = null; // Ownership transfers into `Slot.init` (which installs its own `errdefer`).
     const slot = try Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
     errdefer slot.deinit();
-    if (wait and params.model.engine == null and params.prefix_cache == null) {
+    if (wait and params.model.engine == null and params.prefix_cache == null and params.mongrel_kv == null) {
         if (self.valkey_tier) |vt| vt.stageBeforeQueue(self, slot);
     }
 

@@ -175,6 +175,16 @@ fn rejectThinkingAndReasoningControls(root: std.json.ObjectMap) ?Rejection {
                     if (v != .null) return .{ .msg = "'chat_template_kwargs' thinking/reasoning budget is forbidden with MongrelKV" };
                 }
             }
+            if (obj.get("thinking")) |tv| switch (tv) {
+                .null => {},
+                .bool => |b| if (b) return .{ .msg = "'chat_template_kwargs.thinking' must be disabled with MongrelKV" },
+                else => return .{ .msg = "'chat_template_kwargs.thinking' must be disabled with MongrelKV" },
+            };
+            if (obj.get("reasoning")) |rv| switch (rv) {
+                .null => {},
+                .bool => |b| if (b) return .{ .msg = "'chat_template_kwargs.reasoning' must be disabled with MongrelKV" },
+                else => return .{ .msg = "'chat_template_kwargs.reasoning' must be disabled with MongrelKV" },
+            };
         },
         else => return .{ .msg = "'chat_template_kwargs' must be a JSON object when hydrating a MongrelKV page" },
     };

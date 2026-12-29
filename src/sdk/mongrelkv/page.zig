@@ -483,8 +483,8 @@ fn stageMkkv(
 
     if (geo.is_looped or geo.arch != .standard_or_gemma) return error.UnsupportedArchitecture;
     const concrete_layers = geo.concreteLayerCount();
-    if (concrete_layers == 0 or geo.n_kv_heads == 0) return error.GeometryMismatch;
-    if (page.n_kv_heads != geo.n_kv_heads) return error.GeometryMismatch;
+    if (concrete_layers == 0 or page.n_kv_heads == 0) return error.GeometryMismatch;
+    if (geo.layers.len == 0 and (geo.n_kv_heads == 0 or page.n_kv_heads != geo.n_kv_heads)) return error.GeometryMismatch;
     const end_pos = std.math.add(u64, opts.pos_offset, page.n_tokens) catch return error.ContextOverflow;
     if (geo.max_context > 0 and end_pos >= geo.max_context) return error.ContextOverflow;
 
@@ -517,6 +517,8 @@ fn stageMkkv(
             page_sliding_count += 1;
         }
         if (lspec.head_dim > 0 and lv.head_dim != lspec.head_dim) return error.GeometryMismatch;
+        const exp_kv_heads = if (lspec.n_kv_heads > 0) lspec.n_kv_heads else geo.n_kv_heads;
+        if (exp_kv_heads == 0 or page.n_kv_heads != exp_kv_heads) return error.GeometryMismatch;
     }
     // `spec/MKKV-v2.md` §6: non-zero delta_pos or pos_offset MUST fail closed on pages containing local SWA layers.
     if (delta_pos != 0 and has_local) return error.UnsupportedRopeRebase;

@@ -201,7 +201,14 @@ pub fn propsJson(
 pub fn geometryFromConfig(cfg: *const model_mod.ModelConfig, layer_buf: *[128]mongrelkv.LayerSpec) error{TooManyLayers}!mongrelkv.ModelGeometry {
     if (cfg.num_hidden_layers > layer_buf.len) return error.TooManyLayers;
     const n_layers: usize = @intCast(cfg.num_hidden_layers);
-    const arch: mongrelkv.ArchFamily = if (cfg.isQwen4())
+    const has_unsupported_kv = cfg.mla_kv_lora_rank > 0 or
+        cfg.dsa_kv_lora_rank > 0 or
+        (cfg.v_head_dim > 0 and cfg.v_head_dim != cfg.head_dim) or
+        cfg.dist_span != null or
+        cfg.dist_shard != null;
+    const arch: mongrelkv.ArchFamily = if (has_unsupported_kv)
+        .other
+    else if (cfg.isQwen4())
         .qwen4_hybrid
     else if (std.mem.eql(u8, cfg.model_type, "nemotron_h") or
         std.mem.eql(u8, cfg.model_type, "nemotron_h_puzzle") or
@@ -212,7 +219,7 @@ pub fn geometryFromConfig(cfg: *const model_mod.ModelConfig, layer_buf: *[128]mo
     else
         .standard_or_gemma;
 
-    const yarn_ext: f64 = if (cfg.yarn_factor > 1.0) @as(f64, cfg.yarn_factor) else 0.0;
+    const yarn_ext: f64 = if (cfg.rope_yarn and cfg.yarn_factor > 1.0) @as(f64, cfg.yarn_factor) else 0.0;
     const freq_scale: f64 = if (cfg.rope_scaling_factor > 0.0) 1.0 / @as(f64, cfg.rope_scaling_factor) else 1.0;
 
     for (0..n_layers) |i| {
@@ -238,13 +245,14 @@ pub fn geometryFromConfig(cfg: *const model_mod.ModelConfig, layer_buf: *[128]mo
 
         const is_global = kind == .full;
         const hd: u32 = cfg.layerHeadDim(li);
+        const is_nope = arch == .nemotron_h_cascade or cfg.layer_no_rope[i];
         const partial: f32 = if (is_global) cfg.partial_rotary_factor_global else cfg.partial_rotary_factor;
-        const rdim: u32 = if (arch == .nemotron_h_cascade)
+        const rdim: u32 = if (is_nope)
             0
         else
             @intFromFloat(@round(@as(f64, @floatFromInt(hd)) * @as(f64, partial)));
 
-        const style: mongrelkv.RopeStyle = if (arch == .nemotron_h_cascade)
+        const style: mongrelkv.RopeStyle = if (is_nope or rdim == 0)
             .none
         else if (is_global and cfg.rope_proportional)
             .proportional
@@ -256,13 +264,13 @@ pub fn geometryFromConfig(cfg: *const model_mod.ModelConfig, layer_buf: *[128]mo
         layer_buf[i] = .{
             .kind = kind,
             .head_dim = hd,
-            .n_kv_heads = cfg.num_key_value_heads,
+            .n_kv_heads = cfg.layerKVHeads(li),
             .rope_dim = rdim,
             .rope_base = if (is_global) @as(f64, cfg.rope_theta) else @as(f64, cfg.rope_local_base_freq),
             .rope_style = style,
             .freq_scale = freq_scale,
             .has_k_norm_after_rope = false,
-            .yarn_ext_factor = yarn_ext,
+            .yarn_ext_factor = if (is_global or cfg.isQwen4()) yarn_ext else 0.0,
         };
     }
 

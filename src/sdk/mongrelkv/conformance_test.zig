@@ -1264,6 +1264,8 @@ test "mongrelkv security & geometry hardening: capabilities, full-global/all-or-
             "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking_budget_tokens\":256}",
             "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"preserve_thinking\":true}",
             "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":\"not-an-object\"}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"thinking\":true}}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"reasoning\":true}}",
         };
         for (bypasses) |body| {
             const p = try std.json.parseFromSlice(std.json.Value, a, body, .{});
@@ -1273,5 +1275,49 @@ test "mongrelkv security & geometry hardening: capabilities, full-global/all-or-
             try testing.expectEqual(@as(u32, 400), rej.code);
             try testing.expect(prep == null);
         }
+    }
+
+    // 7. Asymmetric per-layer `n_kv_heads` (e.g. Gemma 4 26B/31B sliding=8, global=2) & per-layer NoPE (`rope_style=.none`).
+    {
+        const raw = try readLocalFile(a, dir, "positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+        var asym_layers: [24]mongrelkv.LayerSpec = undefined;
+        for (0..24) |i| {
+            const is_g = (i == 5 or i == 11 or i == 17 or i == 23);
+            asym_layers[i] = .{
+                .kind = if (is_g) .full else .sliding,
+                .head_dim = if (is_g) 512 else 256,
+                .n_kv_heads = if (is_g) 2 else 8,
+                .rope_dim = 0,
+                .rope_base = 1_000_000.0,
+                .rope_style = .none,
+            };
+        }
+        const asym_geo: mongrelkv.ModelGeometry = .{
+            .arch = .standard_or_gemma,
+            .model_type = "gemma4_text",
+            .num_hidden_layers = 24,
+            .max_context = 131072,
+            .n_kv_heads = 8, // sliding head count != global (2)
+            .head_dim = 256,
+            .global_head_dim = 512,
+            .has_sliding_window = true,
+            .sliding_window = 512,
+            .layers = &asym_layers,
+        };
+        var verified = try security.verifyPageAndManifest(a, raw, null, null, .{});
+        defer verified.deinit(a);
+        var s0 = try mongrelkv.page.stageVerifiedPage(a, &verified, &asym_geo, .{ .pos_offset = 0 });
+        defer s0.deinit();
+        var s16 = try mongrelkv.page.stageVerifiedPage(a, &verified, &asym_geo, .{ .pos_offset = 16 });
+        defer s16.deinit();
+        try testing.expectEqual(@as(usize, 4), s0.kv_layers.len);
+        // NoPE layers (`rope_style == .none`) keep keys bit-identical even with `pos_offset = 16`.
+        for (s0.kv_layers, s16.kv_layers) |l0, l16| {
+            try testing.expectEqualSlices(f32, l0.k_bhtd, l16.k_bhtd);
+            try testing.expectEqualSlices(f32, l0.v_bhtd, l16.v_bhtd);
+        }
+        // Mismatched global `n_kv_heads = 4` vs page `n_kv_heads = 2` MUST fail closed!
+        asym_layers[5].n_kv_heads = 4;
+        try testing.expectError(error.GeometryMismatch, mongrelkv.page.stageVerifiedPage(a, &verified, &asym_geo, .{ .pos_offset = 0 }));
     }
 }

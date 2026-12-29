@@ -231,6 +231,7 @@ pub fn lookAhead(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache, asks: ?*
 /// The prompt boundary goes to the cache as soon as the prompt is read: a request with the same prompt that waits
 /// behind this one restores it instead of reading it again. `commitSlotIfApplicable` adds the decode end.
 pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
+    if (slot.mongrel_kv != null or slot.skip_prefix_cache) return;
     const hc = slot.prefix_cache orelse return;
     const gen = if (slot.legacy_gen) |*g| g else return;
     const binding = prefix_cache_mod.ModuleBinding.forVariant(slot.model.transformer orelse return, slot.cache_variant) orelse return;
