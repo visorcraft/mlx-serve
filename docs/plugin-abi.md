@@ -661,6 +661,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `mask_add_global_only` | `bool` | `false` | `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it. |
 | `bidirectional` | `bool align(8)` | `false` | A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it. |
 | `glp` | `bool align(8)` | `false` | The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset, the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is. |
+| `cancel` | `?*const u8 align(8)` | `null` | Cooperative cancel pointer for whole-prompt prefills (`Caps.whole_prompt_prefill`): the host sets it true when the client disconnects (`@atomicLoad(.acquire)`). Read it through `cancelFlag`: aligned past an older host's end, as `glp` is. |
 
 ### `Ablation` (extern struct)
 
@@ -1374,6 +1375,7 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `pcm_tick` | `?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict` | `null` | Raw PCM only. Advance one frame on the inference thread. Null state starts a stream. Release and clear it at EOS, cancellation or error. |
 | `speech_batch` | `?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void` | `null` | Advance up to max_speakers WAV jobs on one model. Optional tail. |
 | `speech_join_bytes` | `?*const fn (*const anyopaque, body: Str) callconv(.c) u64` | `null` | What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before choosing the frame scheduler: read-only, no MLX calls. |
+| `beside` | `?*const fn (e: *anyopaque, req: *const Request, progress: *const Progress, ctx: *anyopaque, finish: *const fn (ctx: *anyopaque, v: Verdict, result: Str) callconv(.c) void) callconv(.c) bool` | `null` | Runs one job on the calling thread, beside the inference thread, without MLX: no call, no array, no error latch, and no file read through it. Any thread, many at once. `finish` is called exactly once, before the return, with the verdict and `encode`'s result (empty when the audio went through `progress.pcm`), valid only during that call. False = the job needs the inference thread; nothing was started and `finish` was not called. |
 
 ## `quant.zig`
 
@@ -2032,6 +2034,7 @@ Valid only during `submit`: the engine copies what it keeps.
 | `options_json` | `Str` | `.{}` | enable_mtp, enable_drafter, enable_batch_mtp, kv_quant, draft depths... |
 | `no_drafts` | `bool` | `false` | no speculative round of any kind: the plain reference of the exactness contracts |
 | `prompt_logprobs` | `bool` | `false` | Caps.prompt_logprobs |
+| `salt` | `u64` | `0` | kept state is never shared across salts (X-Cache-Group, adapter, GLP, ablation) |
 
 ### `Logprob` (extern struct)
 
@@ -2141,6 +2144,7 @@ Runs on the engine's thread; returns at once. `stop` ends the request as `finish
 | `render` | `?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize` |  |  |
 | `admission` | `?*const Admission` | `null` |  |
 | `context_for` | `?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict` | `null` | The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 = the engine's own). Null = known only once it opens. |
+| `alive` | `?*const fn (e: *anyopaque) callconv(.c) bool` | `null` | False once the engine lost its runtime (a process of its own died): the host unloads it and loads it again on the next request. Null = it cannot lose it. |
 
 ### `Admission` (extern struct)
 
