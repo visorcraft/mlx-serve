@@ -112,11 +112,11 @@ static void test_mkkv_v2_and_rope(const char *conf_dir) {
                 sha256_update_f32_le(&hctx, kf, elems);
                 sha256_update_f32_le(&hctx, vf, elems);
                 {
-                    mk_rope_params_t rp = { MK_ROPE_PROPORTIONAL, page.layers[li].head_dim, 128u, 1000000.0, 1.0, 0 };
-                    EXPECT(mk_rope_rebase_keys_f32(kf, (size_t)page.n_tokens * (size_t)page.n_kv_heads, 64, &rp) == MK_OK,
+                    mk_rope_params_t rp = { MK_ROPE_PROPORTIONAL, page.layers[li].head_dim, 128u, 1000000.0, 1.0, 0, 0.0, NULL, 0u };
+                    EXPECT(mk_rope_rebase_keys_f32_checked(kf, elems, (size_t)page.n_tokens * (size_t)page.n_kv_heads, 64, &rp) == MK_OK,
                            "FP64 proportional RoPE rebase");
                     rp.has_k_norm_after_rope = 1;
-                    EXPECT(mk_rope_rebase_keys_f32(kf, (size_t)page.n_tokens * (size_t)page.n_kv_heads, 64, &rp) == MK_ERR_UNSUPPORTED,
+                    EXPECT(mk_rope_rebase_keys_f32_checked(kf, elems, (size_t)page.n_tokens * (size_t)page.n_kv_heads, 64, &rp) == MK_ERR_UNSUPPORTED,
                            "post-RoPE K-norm fails closed");
                 }
             }
@@ -145,16 +145,30 @@ static void test_hybrid_mhsp_and_chsp(const char *conf_dir) {
     if (buf != NULL) {
         EXPECT(mk_mhsp_decode(buf, len, &mhsp) == MK_OK, "decode mhsp v2");
         EXPECT(mhsp.envelope.version == 2u && mhsp.header.n_gdn == 1u && mhsp.header.n_qsa == 1u, "mhsp geometry");
+        {
+            uint8_t *re_enc = NULL;
+            size_t re_len = 0u;
+            EXPECT(mk_mhsp_encode(&mhsp, MK_RECURRENT_INT8_G32, &re_enc, &re_len) == MK_OK, "re-encode mhsp v2 rec8");
+            EXPECT(re_enc != NULL && re_len == len && memcmp(re_enc, buf, len) == 0, "mhsp v2 rec8 byte-exact roundtrip");
+            mk_free(re_enc);
+        }
         mk_mhsp_page_free(&mhsp);
         free(buf);
     }
 
     snprintf(path, sizeof(path), "%s/positive/chsp_v2_int8_g32.chsp", conf_dir);
     buf = read_all_file(path, &len);
-    EXPECT(buf != NULL && len == 5918u, "read chsp_v2_int8_g32.chsp");
+    EXPECT(buf != NULL && len == 6686u, "read chsp_v2_int8_g32.chsp");
     if (buf != NULL) {
         EXPECT(mk_chsp_decode(buf, len, &chsp) == MK_OK, "decode chsp v2");
         EXPECT(chsp.envelope.version == 2u && chsp.header.rope_dim == 0u && chsp.n_mamba_layers == 2u, "chsp pure-NoPE geometry");
+        {
+            uint8_t *re_enc = NULL;
+            size_t re_len = 0u;
+            EXPECT(mk_chsp_encode(&chsp, MK_RECURRENT_INT8_G32, &re_enc, &re_len) == MK_OK, "re-encode chsp v2 rec8");
+            EXPECT(re_enc != NULL && re_len == len && memcmp(re_enc, buf, len) == 0, "chsp v2 rec8 byte-exact roundtrip");
+            mk_free(re_enc);
+        }
         mk_chsp_page_free(&chsp);
         free(buf);
     }
@@ -162,8 +176,8 @@ static void test_hybrid_mhsp_and_chsp(const char *conf_dir) {
 
 static void test_security_and_confined_io(const char *conf_dir) {
     char sec_dir[1024];
-    uint8_t *manifest = NULL, *raw = NULL, *page = NULL;
-    size_t mlen = 0u, rlen = 0u, plen = 0u;
+    uint8_t *manifest = NULL;
+    size_t mlen = 0u;
     uint8_t comb[32];
     char hex[65];
 
@@ -180,16 +194,20 @@ static void test_security_and_confined_io(const char *conf_dir) {
         mk_free(manifest);
     }
 
-    EXPECT(mk_read_file_confined(sec_dir, "bound_page.raw", 4096u, &raw, &rlen) == MK_OK, "confined read bound_page.raw");
-    EXPECT(mk_read_file_confined(sec_dir, "bound_page.mkkv", MK_MAX_PAGE_BYTES, &page, &plen) == MK_OK, "confined read bound_page.mkkv");
-    if (raw != NULL && page != NULL) {
-        EXPECT(mk_combined_page_checksum(raw, rlen, page, plen, comb) == MK_OK, "combined checksum");
-        mk_hex_encode(comb, 32u, hex);
-        EXPECT(strcmp(hex, "29aac4de40fbda3b82bb86b5e0cd544b26865f2ecad771021ba2e25345b95c3c") == 0,
-               "combined checksum matches bound_page.manifest.json");
+    {
+        mk_confined_bundle_t bundle;
+        EXPECT(mk_read_confined_bundle(sec_dir, "bound_page.mkkv", MK_MAX_PAGE_BYTES, &bundle) == MK_OK,
+               "single-dirfd confined bundle read");
+        EXPECT(bundle.has_manifest != 0 && bundle.has_raw != 0 && bundle.page_len > 0u, "bundle has page+manifest+raw");
+        if (bundle.has_raw && bundle.page_bytes != NULL) {
+            EXPECT(mk_combined_page_checksum(bundle.raw_bytes, bundle.raw_len, bundle.page_bytes, bundle.page_len, comb) == MK_OK,
+                   "combined checksum from confined bundle");
+            mk_hex_encode(comb, 32u, hex);
+            EXPECT(strcmp(hex, "29aac4de40fbda3b82bb86b5e0cd544b26865f2ecad771021ba2e25345b95c3c") == 0,
+                   "combined checksum matches bound_page.manifest.json");
+        }
+        mk_confined_bundle_free(&bundle);
     }
-    mk_free(raw);
-    mk_free(page);
 
     /* Path traversal fails closed */
     EXPECT(mk_read_file_confined(sec_dir, "../vectors.json", 4096u, &manifest, &mlen) == MK_ERR_SECURITY,

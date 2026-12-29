@@ -99,16 +99,40 @@ pub fn forRequest(
     lm: *const LoadedModel,
     has_media: bool,
 ) ?Rejection {
+    return forRequestInternal(allocator, conn, root, lm, has_media, false);
+}
+
+/// Server-side chokepoint for `/v1/completions` (unconditionally rejects `system_prompt_sha256` bindings).
+pub fn forCompletionsRequest(
+    allocator: std.mem.Allocator,
+    conn: *Conn,
+    root: std.json.ObjectMap,
+    lm: *const LoadedModel,
+    has_media: bool,
+) ?Rejection {
+    return forRequestInternal(allocator, conn, root, lm, has_media, true);
+}
+
+fn forRequestInternal(
+    allocator: std.mem.Allocator,
+    conn: *Conn,
+    root: std.json.ObjectMap,
+    lm: *const LoadedModel,
+    has_media: bool,
+    is_completions: bool,
+) ?Rejection {
     conn.clearMongrelKv();
     // True zero-overhead fast path: standard non-MongrelKV requests return immediately
     // before touching `lm.config` or building per-layer geometry.
     if (!mongrelkv.request.hasAnyField(root)) return null;
     const cfg = lm.config orelse return .{ .msg = "Model configuration unavailable for MongrelKV hydration" };
     var layer_buf: [128]mongrelkv.LayerSpec = undefined;
-    const geo = geometryFromConfig(cfg, &layer_buf);
+    const geo = geometryFromConfig(cfg, &layer_buf) catch {
+        return .{ .msg = "Loaded model layer count exceeds MongrelKV geometry capacity (128 layers)" };
+    };
     const launch_cfg: ?*const LaunchConfig = if (http_server.g_mongrel_kv) |*c| c else null;
     var prep: ?*PreparedRequest = null;
-    if (mongrelkv.request.prepareForRequest(allocator, root, launch_cfg, &geo, lm.path, lm.engineBacked(), has_media, &prep)) |rej| {
+    if (mongrelkv.request.prepareForRequestWithEndpoint(allocator, root, launch_cfg, &geo, lm.path, lm.engineBacked(), has_media, is_completions, &prep)) |rej| {
         return rej;
     }
     if (prep) |p| {
@@ -117,20 +141,66 @@ pub fn forRequest(
     return null;
 }
 
-/// Reject multimodal payloads paired with a non-zero MongrelKV RoPE position offset before slot admission.
+/// Reject multimodal payloads paired with a non-zero MongrelKV RoPE offset/origin or hybrid page before slot admission.
 pub fn rejectMultimodalWithOffset(conn: *Conn, has_media: bool) ?Rejection {
     if (!has_media) return null;
     if (conn.mongrel_kv) |p| {
-        if (p.staged.pos_offset > 0) {
+        if (p.staged.format != .mkkv) {
             conn.clearMongrelKv();
-            return .{ .msg = "Non-zero 'mongrel_kv_pos_offset' is not supported with multimodal inputs" };
+            return .{ .msg = "Hybrid MHSP/CHSP state pages are not supported with multimodal inputs" };
+        }
+        if (p.staged.pos_offset > 0 or p.staged.captured_token_origin > 0) {
+            conn.clearMongrelKv();
+            return .{ .msg = "Non-zero 'mongrel_kv_pos_offset' or 'captured_token_origin' is not supported with multimodal inputs" };
         }
     }
     return null;
 }
 
-pub fn geometryFromConfig(cfg: *const model_mod.ModelConfig, layer_buf: *[128]mongrelkv.LayerSpec) mongrelkv.ModelGeometry {
-    const n_layers: usize = @min(@as(usize, cfg.num_hidden_layers), layer_buf.len);
+/// Leading-comma JSON fragment for `GET /props` reporting dynamic MongrelKV + Hybrid capabilities.
+pub fn propsJson(
+    allocator: std.mem.Allocator,
+    cfg: *const model_mod.ModelConfig,
+    is_embedded_engine: bool,
+    launch_cfg: ?*const LaunchConfig,
+) ![]u8 {
+    const enabled = launch_cfg != null and !is_embedded_engine;
+    const allow_inline = if (launch_cfg) |lc| lc.allow_inline_pages else false;
+    const hmac_required = if (launch_cfg) |lc| lc.hmac_key != null else false;
+    var layer_buf: [128]mongrelkv.LayerSpec = undefined;
+    const geo = geometryFromConfig(cfg, &layer_buf) catch {
+        return std.fmt.allocPrint(
+            allocator,
+            ",\"mongrel_kv\":{{\"enabled\":{},\"arch\":\"unsupported_layer_count\",\"supports_mkkv\":false,\"supports_mhsp\":false,\"supports_chsp\":false,\"supports_inject\":false,\"supports_extract\":false,\"allow_inline\":{},\"hmac_required\":{}}}",
+            .{ enabled, allow_inline, hmac_required },
+        );
+    };
+    const caps = mongrelkv.describeCapabilities(&geo);
+    return std.fmt.allocPrint(
+        allocator,
+        ",\"mongrel_kv\":{{\"enabled\":{},\"arch\":\"{s}\",\"supports_mkkv\":{},\"supports_mhsp\":{},\"supports_chsp\":{},\"supports_inject\":{},\"supports_extract\":{},\"concrete_layers\":{d},\"global_attn_layers\":{d},\"sliding_attn_layers\":{d},\"gdn_layers\":{d},\"mamba2_layers\":{d},\"allow_inline\":{},\"hmac_required\":{}}}",
+        .{
+            enabled,
+            @tagName(caps.arch),
+            !is_embedded_engine and caps.supports_mkkv,
+            !is_embedded_engine and caps.supports_mhsp,
+            !is_embedded_engine and caps.supports_chsp,
+            !is_embedded_engine and caps.supports_inject,
+            !is_embedded_engine and caps.supports_extract,
+            caps.concrete_layers,
+            caps.global_attn_layers,
+            caps.sliding_attn_layers,
+            caps.gdn_layers,
+            caps.mamba2_layers,
+            allow_inline,
+            hmac_required,
+        },
+    );
+}
+
+pub fn geometryFromConfig(cfg: *const model_mod.ModelConfig, layer_buf: *[128]mongrelkv.LayerSpec) error{TooManyLayers}!mongrelkv.ModelGeometry {
+    if (cfg.num_hidden_layers > layer_buf.len) return error.TooManyLayers;
+    const n_layers: usize = @intCast(cfg.num_hidden_layers);
     const arch: mongrelkv.ArchFamily = if (cfg.isQwen4())
         .qwen4_hybrid
     else if (std.mem.eql(u8, cfg.model_type, "nemotron_h") or
@@ -200,6 +270,8 @@ pub fn geometryFromConfig(cfg: *const model_mod.ModelConfig, layer_buf: *[128]mo
         .arch = arch,
         .model_type = cfg.model_type,
         .num_hidden_layers = cfg.num_hidden_layers,
+        .num_kv_shared_layers = cfg.num_kv_shared_layers,
+        .is_looped = false,
         .hidden_size = cfg.hidden_size,
         .vocab_size = cfg.vocab_size,
         .max_context = cfg.max_position_embeddings,

@@ -52,6 +52,8 @@ pub const ModelGeometry = struct {
     arch: ArchFamily = .standard_or_gemma,
     model_type: []const u8 = "",
     num_hidden_layers: u32 = 0,
+    num_kv_shared_layers: u32 = 0,
+    is_looped: bool = false,
     hidden_size: u32 = 0,
     vocab_size: u32 = 0,
     max_context: u32 = 0,
@@ -89,6 +91,11 @@ pub const ModelGeometry = struct {
     ssm_n_heads: u32 = 0,
     ssm_head_dim: u32 = 0,
 
+    /// Number of concrete KV-owning layers (`num_hidden_layers - num_kv_shared_layers`).
+    pub fn concreteLayerCount(self: *const ModelGeometry) u32 {
+        return self.num_hidden_layers -| self.num_kv_shared_layers;
+    }
+
     pub fn layerSpec(self: *const ModelGeometry, layer_id: u32) LayerSpec {
         if (layer_id < self.layers.len) return self.layers[layer_id];
         const is_global = if (!self.has_sliding_window or self.sliding_window_pattern == 0)
@@ -113,6 +120,61 @@ pub const ModelGeometry = struct {
         };
     }
 };
+
+/// Dynamic MongrelKV capability descriptor derived from a loaded model's geometry (never hardcoded to Bolt).
+pub const Capabilities = struct {
+    arch: ArchFamily,
+    supports_mkkv: bool,
+    supports_mhsp: bool,
+    supports_chsp: bool,
+    supports_inject: bool,
+    supports_extract: bool,
+    is_looped: bool,
+    concrete_layers: u32,
+    global_attn_layers: u32,
+    sliding_attn_layers: u32,
+    gdn_layers: u32,
+    mamba2_layers: u32,
+    ple_layer_index: ?u32,
+};
+
+/// Dynamically inspect a model geometry and report supported MongrelKV formats & layer counts.
+pub fn describeCapabilities(geo: *const ModelGeometry) Capabilities {
+    const concrete = geo.concreteLayerCount();
+    var n_full: u32 = 0;
+    var n_sliding: u32 = 0;
+    var n_gdn: u32 = 0;
+    var n_mamba: u32 = 0;
+    for (0..concrete) |i| {
+        const spec = geo.layerSpec(@intCast(i));
+        switch (spec.kind) {
+            .full => n_full += 1,
+            .sliding => n_sliding += 1,
+            .gdn => n_gdn += 1,
+            .mamba2 => n_mamba += 1,
+            .other => {},
+        }
+    }
+    const supports_mkkv = !geo.is_looped and geo.arch == .standard_or_gemma and n_full > 0 and n_gdn == 0 and n_mamba == 0;
+    const supports_mhsp = !geo.is_looped and geo.arch == .qwen4_hybrid and (n_full > 0 or n_gdn > 0);
+    const supports_chsp = !geo.is_looped and geo.arch == .nemotron_h_cascade and (n_mamba > 0 or n_full > 0);
+    const any = supports_mkkv or supports_mhsp or supports_chsp;
+    return .{
+        .arch = geo.arch,
+        .supports_mkkv = supports_mkkv,
+        .supports_mhsp = supports_mhsp,
+        .supports_chsp = supports_chsp,
+        .supports_inject = any,
+        .supports_extract = any,
+        .is_looped = geo.is_looped,
+        .concrete_layers = concrete,
+        .global_attn_layers = n_full,
+        .sliding_attn_layers = n_sliding,
+        .gdn_layers = n_gdn,
+        .mamba2_layers = n_mamba,
+        .ple_layer_index = if (supports_mhsp and geo.ple_conv_k > 0) geo.ple_index else null,
+    };
+}
 
 pub const HydrateError = error{
     UnknownMagic,
@@ -310,7 +372,31 @@ pub fn transposeThdToBhtdChecked(
     }
 }
 
-/// Apply canonical FP64-accumulated RoPE rebasing to `[n_vecs, head_dim]` keys via `mk_rope_rebase_keys_f32`.
+/// Transpose `[1, H, T, D]` (engine KVCache layout) to `[T, H, D]` (MongrelKV wire layout)
+/// while verifying every element is finite.
+pub fn transposeBhtdToThdChecked(
+    src_bhtd: []const f32,
+    dst_thd: []f32,
+    n_tokens: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+) HydrateError!void {
+    const expected = n_tokens * n_kv_heads * head_dim;
+    if (src_bhtd.len != expected or dst_thd.len != expected) return error.GeometryMismatch;
+    for (0..n_tokens) |t| {
+        for (0..n_kv_heads) |h| {
+            const src_off = (h * n_tokens + t) * head_dim;
+            const dst_off = (t * n_kv_heads + h) * head_dim;
+            for (0..head_dim) |d| {
+                const v = src_bhtd[src_off + d];
+                if (!std.math.isFinite(v)) return error.NonFiniteValue;
+                dst_thd[dst_off + d] = v;
+            }
+        }
+    }
+}
+
+/// Apply canonical FP64-accumulated RoPE rebasing to `[n_vecs, head_dim]` keys via `mk_rope_rebase_keys_f32_checked`.
 pub fn rebaseRopeKeysF32(
     keys: []f32,
     n_vecs: usize,
@@ -331,8 +417,11 @@ pub fn rebaseRopeKeysF32(
         .rope_base = rope_base,
         .freq_scale = freq_scale,
         .has_k_norm_after_rope = if (has_k_norm_after_rope) 1 else 0,
+        .ext_factor = yarn_ext_factor,
+        .freq_factors = null,
+        .freq_factors_len = 0,
     };
-    const st = mk.mk_rope_rebase_keys_f32(if (keys.len == 0) null else keys.ptr, n_vecs, delta_pos, &params);
+    const st = mk.mk_rope_rebase_keys_f32_checked(if (keys.len == 0) null else keys.ptr, keys.len, n_vecs, delta_pos, &params);
     if (st == mk.MK_OK) return;
     if (st == mk.MK_ERR_NON_FINITE) return error.NonFiniteValue;
     if (st == mk.MK_ERR_UNSUPPORTED) return error.UnsupportedRopeRebase;
@@ -392,26 +481,61 @@ fn stageMkkv(
     if (st != mk.MK_OK) return mapCStatus(st);
     defer mk.mk_mkkv_page_free(&page);
 
-    if (geo.num_hidden_layers == 0 or geo.n_kv_heads == 0) return error.GeometryMismatch;
+    if (geo.is_looped or geo.arch != .standard_or_gemma) return error.UnsupportedArchitecture;
+    const concrete_layers = geo.concreteLayerCount();
+    if (concrete_layers == 0 or geo.n_kv_heads == 0) return error.GeometryMismatch;
     if (page.n_kv_heads != geo.n_kv_heads) return error.GeometryMismatch;
     const end_pos = std.math.add(u64, opts.pos_offset, page.n_tokens) catch return error.ContextOverflow;
     if (geo.max_context > 0 and end_pos >= geo.max_context) return error.ContextOverflow;
 
     const delta_pos: i64 = @as(i64, opts.pos_offset) - @as(i64, verified.captured_token_origin);
     const n_layers: usize = page.n_layers;
+    if (n_layers == 0) return error.GeometryMismatch;
+
+    const seen = allocator.alloc(bool, concrete_layers) catch return error.OutOfMemory;
+    defer allocator.free(seen);
+    @memset(seen, false);
+
     var has_local = false;
+    var page_global_count: u32 = 0;
+    var page_sliding_count: u32 = 0;
     for (0..n_layers) |i| {
         const lv = page.layers[i];
-        if (lv.layer_id >= geo.num_hidden_layers) return error.GeometryMismatch;
+        if (lv.layer_id >= concrete_layers) return error.GeometryMismatch;
+        if (seen[lv.layer_id]) return error.GeometryMismatch;
+        seen[lv.layer_id] = true;
         const lspec = geo.layerSpec(lv.layer_id);
         if (lspec.kind == .gdn or lspec.kind == .mamba2 or lspec.kind == .other) return error.UnsupportedArchitecture;
-        if (lv.is_global == 0) has_local = true;
-        if (lv.is_global != 0 and lspec.kind == .sliding) return error.GeometryMismatch;
+        const model_is_global = (lspec.kind == .full);
+        const page_is_global = (lv.is_global != 0);
+        // Symmetric is_global check: global page layer MUST target full attention, local MUST target sliding.
+        if (page_is_global != model_is_global) return error.GeometryMismatch;
+        if (page_is_global) {
+            page_global_count += 1;
+        } else {
+            has_local = true;
+            page_sliding_count += 1;
+        }
         if (lspec.head_dim > 0 and lv.head_dim != lspec.head_dim) return error.GeometryMismatch;
     }
-    // `spec/MKKV-v2.md` §6: non-zero delta_pos MUST fail closed on pages containing local SWA layers.
+    // `spec/MKKV-v2.md` §6: non-zero delta_pos or pos_offset MUST fail closed on pages containing local SWA layers.
     if (delta_pos != 0 and has_local) return error.UnsupportedRopeRebase;
     if (opts.pos_offset > 0 and has_local) return error.UnsupportedPosOffset;
+
+    // Enforce full-global coverage AND all-or-zero SWA coverage across all concrete KV-owning layers so
+    // no attention layer type is ever left at inconsistent sequence offsets (unless caller explicitly
+    // opts out for legacy donor/partial-SWA conformance scopes).
+    var model_global_count: u32 = 0;
+    var model_sliding_count: u32 = 0;
+    for (0..concrete_layers) |li| {
+        switch (geo.layerSpec(@intCast(li)).kind) {
+            .full => model_global_count += 1,
+            .sliding => model_sliding_count += 1,
+            else => {},
+        }
+    }
+    if (page_global_count != model_global_count) return error.GeometryMismatch;
+    if (page_sliding_count != 0 and page_sliding_count != model_sliding_count) return error.GeometryMismatch;
 
     var kv_layers = allocator.alloc(StagedKvLayer, n_layers) catch return error.OutOfMemory;
     var built: usize = 0;
@@ -518,8 +642,8 @@ fn stageMhsp(
     opts: StageOptions,
     salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
 ) HydrateError!StagedHydration {
-    // Fail closed on any architecture other than Qwen4 hybrid (`MHSP`).
-    if (geo.arch != .qwen4_hybrid) return error.UnsupportedArchitecture;
+    // Fail closed on any architecture other than non-looped Qwen4 hybrid (`MHSP`).
+    if (geo.is_looped or geo.arch != .qwen4_hybrid) return error.UnsupportedArchitecture;
     if (opts.pos_offset != 0 or verified.captured_token_origin != 0) return error.UnsupportedPosOffset;
 
     var page: mk.mk_mhsp_page_t = undefined;
@@ -532,6 +656,7 @@ fn stageMhsp(
     const h = page.header;
     if (geo.num_hidden_layers > 0 and h.n_layers != geo.num_hidden_layers) return error.GeometryMismatch;
     if (geo.hidden_size > 0 and h.hidden != geo.hidden_size) return error.GeometryMismatch;
+    if (geo.vocab_size > 0 and h.vocab != geo.vocab_size) return error.GeometryMismatch;
     if (geo.n_kv_heads > 0 and h.n_kv_heads != geo.n_kv_heads) return error.GeometryMismatch;
     if (geo.head_dim > 0 and h.head_dim != geo.head_dim) return error.GeometryMismatch;
     if (geo.gdn_nk > 0 and h.gdn_nk != geo.gdn_nk) return error.GeometryMismatch;
@@ -540,6 +665,12 @@ fn stageMhsp(
     if (geo.gdn_dv > 0 and h.gdn_dv != geo.gdn_dv) return error.GeometryMismatch;
     if (geo.gdn_dconv > 0 and h.gdn_dconv != geo.gdn_dconv) return error.GeometryMismatch;
     if (geo.max_context > 0 and page.envelope.n_pos >= geo.max_context) return error.ContextOverflow;
+
+    // Track seen layer_ids per layer_type so duplicate layer_ids always fail closed.
+    const seen_layer = allocator.alloc(bool, h.n_layers) catch return error.OutOfMemory;
+    defer allocator.free(seen_layer);
+    @memset(seen_layer, false);
+    var seen_mtp = false;
 
     var kv_list: std.ArrayList(StagedKvLayer) = .empty;
     errdefer {
@@ -563,6 +694,19 @@ fn stageMhsp(
     for (0..page.n_layer_rows) |i| {
         const layer = page.layers[i];
         const row = layer.row;
+        if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_MTP) {
+            if (seen_mtp) return error.GeometryMismatch;
+            seen_mtp = true;
+            continue;
+        }
+        if (row.layer_id >= h.n_layers) return error.GeometryMismatch;
+        if (seen_layer[row.layer_id]) return error.GeometryMismatch;
+        seen_layer[row.layer_id] = true;
+        if (geo.layers.len > 0) {
+            const lkind = geo.layerSpec(row.layer_id).kind;
+            if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_QSA and lkind != .full) return error.GeometryMismatch;
+            if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_GDN and lkind != .gdn) return error.GeometryMismatch;
+        }
         if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_QSA) {
             if (page.envelope.n_pos > 0 and (row.presence & mk.MK_MHSP_PRESENCE_KV) == 0) {
                 return error.GeometryMismatch;
@@ -643,7 +787,15 @@ fn stageMhsp(
     errdefer if (nextn.len > 0) allocator.free(nextn);
     const tok_hist: []i32 = if (page.tok_hist_len > 0) blk: {
         const buf = allocator.alloc(i32, page.tok_hist_len) catch return error.OutOfMemory;
-        @memcpy(buf, page.tok_hist[0..page.tok_hist_len]);
+        errdefer allocator.free(buf);
+        const vocab_bound: u32 = if (geo.vocab_size > 0) geo.vocab_size else h.vocab;
+        for (0..page.tok_hist_len) |ti| {
+            const tv = page.tok_hist[ti];
+            if (tv < 0 or (vocab_bound > 0 and @as(u32, @intCast(tv)) >= vocab_bound)) {
+                return error.GeometryMismatch;
+            }
+            buf[ti] = tv;
+        }
         break :blk buf;
     } else &.{};
     errdefer if (tok_hist.len > 0) allocator.free(tok_hist);
@@ -879,5 +1031,446 @@ fn computeStagedDigest(s: *const StagedHydration) [64]u8 {
     mk.mk_hex_encode(&digest, 32, &hex_buf);
     var out: [64]u8 = undefined;
     @memcpy(&out, hex_buf[0..64]);
+    return out;
+}
+
+// ============================================================================
+// Host-Side Canonical Wire Encoding / Extraction (`MKKV`, `MHSP`, `CHSP`)
+// Delegates 100% of quantization, framing, and CRC/checksums to `mongrelkv.h`.
+// ============================================================================
+
+pub const MkkvQuantKind = enum {
+    bf16,
+    int8_g32,
+    int4_g32,
+
+    pub fn toC(self: MkkvQuantKind) mk.mk_mkkv_quant_t {
+        return switch (self) {
+            .bf16 => mk.MK_MKKV_QUANT_BF16,
+            .int8_g32 => mk.MK_MKKV_QUANT_INT8_G32,
+            .int4_g32 => mk.MK_MKKV_QUANT_INT4_G32,
+        };
+    }
+};
+
+pub const HybridRecurrentQuant = enum {
+    fp32,
+    int8_g32,
+    bf16,
+
+    pub fn toC(self: HybridRecurrentQuant) mk.mk_hybrid_recurrent_quant_t {
+        return switch (self) {
+            .fp32 => mk.MK_RECURRENT_FP32,
+            .int8_g32 => mk.MK_RECURRENT_INT8_G32,
+            .bf16 => mk.MK_RECURRENT_BF16,
+        };
+    }
+};
+
+pub const HybridKvType = enum(u8) {
+    f16 = mk.MK_HYBRID_KV_F16,
+    q8_0 = mk.MK_HYBRID_KV_Q8_0,
+};
+
+pub const MkkvExtractLayer = struct {
+    layer_id: u16,
+    head_dim: u16,
+    is_global: bool,
+    quant: MkkvQuantKind = .int4_g32,
+    /// `[1, n_kv_heads, n_tokens, head_dim]` engine-order FP32 buffers.
+    k_bhtd: []const f32,
+    v_bhtd: []const f32,
+};
+
+pub fn encodeMkkvFromBhtd(
+    allocator: std.mem.Allocator,
+    version: u16,
+    scope: mk.mk_mkkv_scope_t,
+    page_quant: MkkvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+    layers: []const MkkvExtractLayer,
+    strict_bolt_geometry: bool,
+) HydrateError![]u8 {
+    if (layers.len == 0 or n_tokens == 0 or n_kv_heads == 0) return error.GeometryMismatch;
+    if (version != 1 and version != 2) return error.DecodeFailed;
+
+    const c_layers = allocator.alloc(mk.mk_mkkv_layer_input_t, layers.len) catch return error.OutOfMemory;
+    defer allocator.free(c_layers);
+    const k_bufs = allocator.alloc([]f32, layers.len) catch return error.OutOfMemory;
+    defer allocator.free(k_bufs);
+    const v_bufs = allocator.alloc([]f32, layers.len) catch return error.OutOfMemory;
+    defer allocator.free(v_bufs);
+    var built: usize = 0;
+    defer {
+        for (0..built) |i| {
+            allocator.free(k_bufs[i]);
+            allocator.free(v_bufs[i]);
+        }
+    }
+
+    for (layers, 0..) |l, i| {
+        const elems = @as(usize, n_tokens) * @as(usize, n_kv_heads) * @as(usize, l.head_dim);
+        k_bufs[i] = allocator.alloc(f32, elems) catch return error.OutOfMemory;
+        v_bufs[i] = allocator.alloc(f32, elems) catch {
+            allocator.free(k_bufs[i]);
+            return error.OutOfMemory;
+        };
+        built = i + 1;
+        try transposeBhtdToThdChecked(l.k_bhtd, k_bufs[i], n_tokens, n_kv_heads, l.head_dim);
+        try transposeBhtdToThdChecked(l.v_bhtd, v_bufs[i], n_tokens, n_kv_heads, l.head_dim);
+        c_layers[i] = .{
+            .layer_id = l.layer_id,
+            .head_dim = l.head_dim,
+            .is_global = if (l.is_global) 1 else 0,
+            .quant = if (version == 1) page_quant.toC() else l.quant.toC(),
+            .k_f32 = k_bufs[i].ptr,
+            .v_f32 = v_bufs[i].ptr,
+        };
+    }
+
+    var raw_ptr: ?[*]u8 = null;
+    var raw_len: usize = 0;
+    const st = if (version == 1)
+        mk.mk_mkkv_encode_v1(scope, page_quant.toC(), n_tokens, n_kv_heads, c_layers.ptr, layers.len, if (strict_bolt_geometry) 1 else 0, &raw_ptr, &raw_len)
+    else
+        mk.mk_mkkv_encode_v2(scope, n_tokens, n_kv_heads, c_layers.ptr, layers.len, if (strict_bolt_geometry) 1 else 0, &raw_ptr, &raw_len);
+    if (st != mk.MK_OK) return mapCStatus(st);
+    defer mk.mk_free(raw_ptr);
+
+    const out = allocator.alloc(u8, raw_len) catch return error.OutOfMemory;
+    if (raw_len > 0) @memcpy(out, raw_ptr.?[0..raw_len]);
+    return out;
+}
+
+fn encodeHybridKvFromBhtd(
+    allocator: std.mem.Allocator,
+    bhtd: []const f32,
+    n_tokens: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    kv_type: HybridKvType,
+) HydrateError![]u8 {
+    const elems = @as(usize, n_tokens) * @as(usize, n_kv_heads) * @as(usize, head_dim);
+    const thd = allocator.alloc(f32, elems) catch return error.OutOfMemory;
+    defer allocator.free(thd);
+    try transposeBhtdToThdChecked(bhtd, thd, n_tokens, n_kv_heads, head_dim);
+
+    switch (kv_type) {
+        .f16 => {
+            const out = allocator.alloc(u8, elems * 2) catch return error.OutOfMemory;
+            errdefer allocator.free(out);
+            for (0..elems) |i| {
+                var bits: u16 = 0;
+                const st = mk.mk_f32_to_f16_finite(thd[i], &bits);
+                if (st != mk.MK_OK) return mapCStatus(st);
+                std.mem.writeInt(u16, out[i * 2 ..][0..2], bits, .little);
+            }
+            return out;
+        },
+        .q8_0 => {
+            var q_ptr: ?[*]u8 = null;
+            var q_len: usize = 0;
+            const st = mk.mk_hybrid_kv_quantize_q8_0(thd.ptr, elems, &q_ptr, &q_len);
+            if (st != mk.MK_OK) return mapCStatus(st);
+            defer mk.mk_free(q_ptr);
+            const out = allocator.alloc(u8, q_len) catch return error.OutOfMemory;
+            if (q_len > 0) @memcpy(out, q_ptr.?[0..q_len]);
+            return out;
+        },
+    }
+}
+
+pub const HybridEnvelopeMeta = struct {
+    n_pos: u32,
+    tmax: u32,
+    model_fingerprint: [32]u8 = @splat(0),
+    tokenizer_fingerprint: [32]u8 = @splat(0),
+    adapter_fingerprint: [32]u8 = @splat(0),
+    prefix_token_sha256: [32]u8 = @splat(0),
+    recurrent_quant: HybridRecurrentQuant = .int8_g32,
+    kv_type: HybridKvType = .f16,
+};
+
+pub const MhspExtractInput = struct {
+    meta: HybridEnvelopeMeta,
+    header: mk.mk_mhsp_header_t,
+    kv_layers: []const StagedKvLayer,
+    qsa_indexers: []const StagedQsaIndexer,
+    recurrent_layers: []const StagedRecurrentLayer,
+    mtp_kv: ?StagedKvLayer = null,
+    ple_conv_f32: []const f32,
+    tok_hist: []const i32,
+    last_h_nextn_f32: []const f32,
+};
+
+/// Encode live Qwen4 hybrid state (QSA KV + indexer ring/pooled + GDN conv/state + PLE conv/tok_hist + optional MTP)
+/// into canonical `MHSP` v1 (`fp32`) or v2 (`int8_g32` `rec8` / `bf16`) wire bytes via `mk_mhsp_encode`.
+pub fn encodeMhspFromHost(allocator: std.mem.Allocator, input: MhspExtractInput) HydrateError![]u8 {
+    if (input.header.enable_thinking != 0) return error.UnsupportedArchitecture;
+    const mtp_count: usize = if (input.mtp_kv != null) 1 else 0;
+    const total_rows = input.kv_layers.len + input.recurrent_layers.len + mtp_count;
+    if (total_rows == 0) return error.GeometryMismatch;
+
+    var c_page: mk.mk_mhsp_page_t = std.mem.zeroes(mk.mk_mhsp_page_t);
+    c_page.envelope.magic = .{ 'M', 'H', 'S', 'P' };
+    c_page.envelope.version = if (input.meta.recurrent_quant == .fp32) mk.MK_HYBRID_VERSION_V1 else mk.MK_HYBRID_VERSION_V2;
+    c_page.envelope.flags = switch (input.meta.recurrent_quant) {
+        .fp32 => 0,
+        .int8_g32 => mk.MK_HYBRID_FLAG_RECURRENT_INT8_G32,
+        .bf16 => mk.MK_HYBRID_FLAG_RECURRENT_BF16,
+    };
+    c_page.envelope.n_pos = input.meta.n_pos;
+    c_page.envelope.tmax = input.meta.tmax;
+    c_page.envelope.model_fingerprint = input.meta.model_fingerprint;
+    c_page.envelope.tokenizer_fingerprint = input.meta.tokenizer_fingerprint;
+    c_page.envelope.adapter_fingerprint = input.meta.adapter_fingerprint;
+    c_page.envelope.prefix_token_sha256 = input.meta.prefix_token_sha256;
+    c_page.envelope.recurrent_quant = input.meta.recurrent_quant.toC();
+    c_page.header = input.header;
+    c_page.header.kv_type = @intFromEnum(input.meta.kv_type);
+    c_page.header.has_mtp = @intCast(mtp_count);
+
+    const c_layers = allocator.alloc(mk.mk_mhsp_layer_t, total_rows) catch return error.OutOfMemory;
+    defer allocator.free(c_layers);
+    @memset(c_layers, std.mem.zeroes(mk.mk_mhsp_layer_t));
+
+    // Keep track of owned encoded K/V byte buffers so they are freed after `mk_mhsp_encode`.
+    var owned_bufs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_bufs.items) |b| allocator.free(b);
+        owned_bufs.deinit(allocator);
+    }
+
+    // Build rows in ascending layer_id order (merging QSA + GDN).
+    var row_idx: usize = 0;
+    for (input.kv_layers) |kv| {
+        const kb = try encodeHybridKvFromBhtd(allocator, kv.k_bhtd, input.meta.n_pos, input.header.n_kv_heads, input.header.head_dim, input.meta.kv_type);
+        owned_bufs.append(allocator, kb) catch {
+            allocator.free(kb);
+            return error.OutOfMemory;
+        };
+        const vb = try encodeHybridKvFromBhtd(allocator, kv.v_bhtd, input.meta.n_pos, input.header.n_kv_heads, input.header.head_dim, input.meta.kv_type);
+        owned_bufs.append(allocator, vb) catch {
+            allocator.free(vb);
+            return error.OutOfMemory;
+        };
+        var presence: u8 = mk.MK_MHSP_PRESENCE_KV;
+        var pool_stride: u32 = input.header.idx_kpool;
+        var n_pool: u32 = 0;
+        var ring_ptr: ?[*]f32 = null;
+        var ring_len: usize = 0;
+        var pooled_ptr: ?[*]f32 = null;
+        var pooled_len: usize = 0;
+        for (input.qsa_indexers) |q| {
+            if (q.layer_id == kv.layer_id) {
+                presence |= mk.MK_MHSP_PRESENCE_INDEXER;
+                pool_stride = q.pool_stride;
+                n_pool = q.n_pool;
+                ring_ptr = if (q.ring_f32.len > 0) @constCast(q.ring_f32.ptr) else null;
+                ring_len = q.ring_f32.len;
+                pooled_ptr = if (q.pooled_f32.len > 0) @constCast(q.pooled_f32.ptr) else null;
+                pooled_len = q.pooled_f32.len;
+                break;
+            }
+        }
+        c_layers[row_idx] = .{
+            .row = .{
+                .layer_id = @intCast(kv.layer_id),
+                .layer_type = mk.MK_MHSP_LAYER_TYPE_QSA,
+                .presence = presence,
+                .pool_stride = pool_stride,
+                .n_pool = n_pool,
+                .reserved = 0,
+            },
+            .k_bytes = kb.ptr,
+            .v_bytes = vb.ptr,
+            .kv_bytes_len = kb.len,
+            .indexer_ring = ring_ptr,
+            .indexer_ring_len = ring_len,
+            .indexer_pooled_keys = pooled_ptr,
+            .indexer_pooled_len = pooled_len,
+            .gdn_conv_state = null,
+            .gdn_conv_len = 0,
+            .gdn_state = null,
+            .gdn_state_len = 0,
+        };
+        row_idx += 1;
+    }
+    const gdn_pool_stride: u32 = if (input.header.idx_kpool > 0) input.header.idx_kpool else 1;
+    const gdn_n_pool: u32 = input.meta.n_pos / gdn_pool_stride;
+    for (input.recurrent_layers) |rec| {
+        c_layers[row_idx] = .{
+            .row = .{
+                .layer_id = @intCast(rec.layer_id),
+                .layer_type = mk.MK_MHSP_LAYER_TYPE_GDN,
+                .presence = mk.MK_MHSP_PRESENCE_GDN | mk.MK_MHSP_PRESENCE_CONV,
+                .pool_stride = gdn_pool_stride,
+                .n_pool = gdn_n_pool,
+                .reserved = 0,
+            },
+            .k_bytes = null,
+            .v_bytes = null,
+            .kv_bytes_len = 0,
+            .indexer_ring = null,
+            .indexer_ring_len = 0,
+            .indexer_pooled_keys = null,
+            .indexer_pooled_len = 0,
+            .gdn_conv_state = if (rec.conv_f32.len > 0) @constCast(rec.conv_f32.ptr) else null,
+            .gdn_conv_len = rec.conv_f32.len,
+            .gdn_state = if (rec.state_f32.len > 0) @constCast(rec.state_f32.ptr) else null,
+            .gdn_state_len = rec.state_f32.len,
+        };
+        row_idx += 1;
+    }
+
+    // Sort non-MTP rows by ascending `layer_id`, then append MTP row last if present.
+    std.mem.sort(mk.mk_mhsp_layer_t, c_layers[0..row_idx], {}, struct {
+        fn lessThan(_: void, a: mk.mk_mhsp_layer_t, b: mk.mk_mhsp_layer_t) bool {
+            return a.row.layer_id < b.row.layer_id;
+        }
+    }.lessThan);
+
+    if (input.mtp_kv) |mtp| {
+        const kb = try encodeHybridKvFromBhtd(allocator, mtp.k_bhtd, input.meta.n_pos, input.header.n_kv_heads, input.header.head_dim, input.meta.kv_type);
+        owned_bufs.append(allocator, kb) catch {
+            allocator.free(kb);
+            return error.OutOfMemory;
+        };
+        const vb = try encodeHybridKvFromBhtd(allocator, mtp.v_bhtd, input.meta.n_pos, input.header.n_kv_heads, input.header.head_dim, input.meta.kv_type);
+        owned_bufs.append(allocator, vb) catch {
+            allocator.free(vb);
+            return error.OutOfMemory;
+        };
+        c_layers[row_idx] = .{
+            .row = .{
+                .layer_id = @intCast(input.header.n_layers),
+                .layer_type = mk.MK_MHSP_LAYER_TYPE_MTP,
+                .presence = mk.MK_MHSP_PRESENCE_KV,
+                .pool_stride = gdn_pool_stride,
+                .n_pool = gdn_n_pool,
+                .reserved = 0,
+            },
+            .k_bytes = kb.ptr,
+            .v_bytes = vb.ptr,
+            .kv_bytes_len = kb.len,
+            .indexer_ring = null,
+            .indexer_ring_len = 0,
+            .indexer_pooled_keys = null,
+            .indexer_pooled_len = 0,
+            .gdn_conv_state = null,
+            .gdn_conv_len = 0,
+            .gdn_state = null,
+            .gdn_state_len = 0,
+        };
+        row_idx += 1;
+    }
+
+    c_page.layers = c_layers.ptr;
+    c_page.n_layer_rows = c_layers.len;
+    c_page.ple_conv = if (input.ple_conv_f32.len > 0) @constCast(input.ple_conv_f32.ptr) else null;
+    c_page.ple_conv_len = input.ple_conv_f32.len;
+    c_page.tok_hist = if (input.tok_hist.len > 0) @constCast(input.tok_hist.ptr) else null;
+    c_page.tok_hist_len = input.tok_hist.len;
+    c_page.last_h_nextn = if (input.last_h_nextn_f32.len > 0) @constCast(input.last_h_nextn_f32.ptr) else null;
+    c_page.last_h_nextn_len = input.last_h_nextn_f32.len;
+
+    var raw_ptr: ?[*]u8 = null;
+    var raw_len: usize = 0;
+    const st = mk.mk_mhsp_encode(&c_page, input.meta.recurrent_quant.toC(), &raw_ptr, &raw_len);
+    if (st != mk.MK_OK) return mapCStatus(st);
+    defer mk.mk_free(raw_ptr);
+
+    const out = allocator.alloc(u8, raw_len) catch return error.OutOfMemory;
+    if (raw_len > 0) @memcpy(out, raw_ptr.?[0..raw_len]);
+    return out;
+}
+
+pub const ChspExtractInput = struct {
+    meta: HybridEnvelopeMeta,
+    header: mk.mk_chsp_header_t,
+    position_contract: []const u8,
+    layer_pattern: []const u8,
+    recurrent_layers: []const StagedRecurrentLayer,
+    kv_layers: []const StagedKvLayer,
+    last_hidden_f32: []const f32,
+};
+
+/// Encode live Cascade 3 / Nemotron-H hybrid state (Mamba-2 conv/SSM + NoPE attention KV + last_hidden)
+/// into canonical `CHSP` v1 (`fp32`) or v2 (`int8_g32` `rec8` / `bf16`) wire bytes via `mk_chsp_encode`.
+pub fn encodeChspFromHost(allocator: std.mem.Allocator, input: ChspExtractInput) HydrateError![]u8 {
+    var c_page: mk.mk_chsp_page_t = std.mem.zeroes(mk.mk_chsp_page_t);
+    c_page.envelope.magic = .{ 'C', 'H', 'S', 'P' };
+    c_page.envelope.version = if (input.meta.recurrent_quant == .fp32) mk.MK_HYBRID_VERSION_V1 else mk.MK_HYBRID_VERSION_V2;
+    c_page.envelope.flags = switch (input.meta.recurrent_quant) {
+        .fp32 => 0,
+        .int8_g32 => mk.MK_HYBRID_FLAG_RECURRENT_INT8_G32,
+        .bf16 => mk.MK_HYBRID_FLAG_RECURRENT_BF16,
+    };
+    c_page.envelope.n_pos = input.meta.n_pos;
+    c_page.envelope.tmax = input.meta.tmax;
+    c_page.envelope.model_fingerprint = input.meta.model_fingerprint;
+    c_page.envelope.tokenizer_fingerprint = input.meta.tokenizer_fingerprint;
+    c_page.envelope.adapter_fingerprint = input.meta.adapter_fingerprint;
+    c_page.envelope.prefix_token_sha256 = input.meta.prefix_token_sha256;
+    c_page.envelope.recurrent_quant = input.meta.recurrent_quant.toC();
+    c_page.header = input.header;
+    c_page.header.kv_type = @intFromEnum(input.meta.kv_type);
+    c_page.header.position_contract = if (input.position_contract.len > 0) @constCast(input.position_contract.ptr) else null;
+    c_page.header.position_contract_len = @intCast(input.position_contract.len);
+    c_page.header.layer_pattern = if (input.layer_pattern.len > 0) @constCast(input.layer_pattern.ptr) else null;
+    c_page.header.layer_pattern_len = @intCast(input.layer_pattern.len);
+
+    const mamba_layers = allocator.alloc(mk.mk_chsp_mamba_layer_t, input.recurrent_layers.len) catch return error.OutOfMemory;
+    defer allocator.free(mamba_layers);
+    for (input.recurrent_layers, 0..) |r, i| {
+        mamba_layers[i] = .{
+            .conv_state = if (r.conv_f32.len > 0) @constCast(r.conv_f32.ptr) else null,
+            .conv_len = r.conv_f32.len,
+            .ssm_state = if (r.state_f32.len > 0) @constCast(r.state_f32.ptr) else null,
+            .ssm_len = r.state_f32.len,
+        };
+    }
+
+    var owned_bufs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_bufs.items) |b| allocator.free(b);
+        owned_bufs.deinit(allocator);
+    }
+    const attn_layers = allocator.alloc(mk.mk_chsp_attn_layer_t, input.kv_layers.len) catch return error.OutOfMemory;
+    defer allocator.free(attn_layers);
+    for (input.kv_layers, 0..) |kv, i| {
+        const kb = try encodeHybridKvFromBhtd(allocator, kv.k_bhtd, input.meta.n_pos, input.header.n_kv_heads, input.header.head_dim, input.meta.kv_type);
+        owned_bufs.append(allocator, kb) catch {
+            allocator.free(kb);
+            return error.OutOfMemory;
+        };
+        const vb = try encodeHybridKvFromBhtd(allocator, kv.v_bhtd, input.meta.n_pos, input.header.n_kv_heads, input.header.head_dim, input.meta.kv_type);
+        owned_bufs.append(allocator, vb) catch {
+            allocator.free(vb);
+            return error.OutOfMemory;
+        };
+        attn_layers[i] = .{
+            .k_bytes = kb.ptr,
+            .v_bytes = vb.ptr,
+            .kv_bytes_len = kb.len,
+        };
+    }
+
+    c_page.mamba_layers = if (mamba_layers.len > 0) mamba_layers.ptr else null;
+    c_page.n_mamba_layers = mamba_layers.len;
+    c_page.attn_layers = if (attn_layers.len > 0) attn_layers.ptr else null;
+    c_page.n_attn_layers = attn_layers.len;
+    c_page.last_hidden = if (input.last_hidden_f32.len > 0) @constCast(input.last_hidden_f32.ptr) else null;
+    c_page.last_hidden_len = input.last_hidden_f32.len;
+
+    var raw_ptr: ?[*]u8 = null;
+    var raw_len: usize = 0;
+    const st = mk.mk_chsp_encode(&c_page, input.meta.recurrent_quant.toC(), &raw_ptr, &raw_len);
+    if (st != mk.MK_OK) return mapCStatus(st);
+    defer mk.mk_free(raw_ptr);
+
+    const out = allocator.alloc(u8, raw_len) catch return error.OutOfMemory;
+    if (raw_len > 0) @memcpy(out, raw_ptr.?[0..raw_len]);
     return out;
 }

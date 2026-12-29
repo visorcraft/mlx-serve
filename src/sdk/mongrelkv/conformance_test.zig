@@ -91,6 +91,7 @@ fn boltE4bGeometry() mongrelkv.ModelGeometry {
         .arch = .standard_or_gemma,
         .model_type = "gemma4",
         .num_hidden_layers = 42,
+        .num_kv_shared_layers = 18,
         .hidden_size = 2560,
         .vocab_size = 262144,
         .max_context = 131072,
@@ -222,7 +223,7 @@ test "mongrelkv conformance: all 11 positive fixtures match byte_len, CRC32, SHA
     }
 }
 
-test "mongrelkv conformance: all 24 adversarial negative fixtures fail closed" {
+test "mongrelkv conformance: all adversarial negative fixtures fail closed" {
     const a = testing.allocator;
     const dir = (try findConformanceDir(a)) orelse return error.SkipZigTest;
     defer a.free(dir);
@@ -232,7 +233,7 @@ test "mongrelkv conformance: all 24 adversarial negative fixtures fail closed" {
     const parsed = try std.json.parseFromSlice(std.json.Value, a, vec_bytes, .{});
     defer parsed.deinit();
     const neg_arr = parsed.value.object.get("negative").?.array.items;
-    try testing.expectEqual(@as(usize, 24), neg_arr.len);
+    try testing.expect(neg_arr.len >= 24);
 
     for (neg_arr) |item| {
         const obj = item.object;
@@ -995,5 +996,282 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         try testing.expect(prep.?.staged.sparse_swa_compacted);
         try testing.expect(prep.?.staged.cache_variant != 0);
         try testing.expect(std.mem.startsWith(u8, &prep.?.staged.isolation_salt, "mongrelkv:"));
+    }
+}
+
+test "mongrelkv extract+encode round-trip: MKKV v2, MHSP v2 rec8, and CHSP v2 rec8" {
+    const a = testing.allocator;
+    const dir = (try findConformanceDir(a)) orelse return error.SkipZigTest;
+    defer a.free(dir);
+
+    // 1. MKKV v2 extract from live CpuReferenceCache -> encode -> re-stage -> verify parity.
+    {
+        const raw = try readLocalFile(a, dir, "positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+        defer a.free(raw);
+        const geo = boltE4bGeometry();
+        const sha = security.computeSha256Hex(raw);
+        const crc = security.computeCrc32(raw);
+        var vp: security.VerifiedPage = .{ .bytes = raw, .crc32 = crc, .sha256_hex = sha };
+        var staged = try page_mod.stageVerifiedPage(a, &vp, &geo, .{ .strict_bolt_geometry = true });
+        defer staged.deinit();
+
+        var cache = try mongrelkv.CpuReferenceCache.init(a, 24);
+        defer cache.deinit();
+        try cache.hydrateAtomic(&staged, &sha, crc);
+
+        const extracted = try cache.extractMkkv(a, 2, mk.MK_SCOPE_FA_5_11_17_23, .int4_g32, true, true);
+        defer a.free(extracted);
+        try testing.expectEqual(raw.len, extracted.len);
+
+        const ex_sha = security.computeSha256Hex(extracted);
+        const ex_crc = security.computeCrc32(extracted);
+        var ex_vp: security.VerifiedPage = .{ .bytes = extracted, .crc32 = ex_crc, .sha256_hex = ex_sha };
+        var restaged = try page_mod.stageVerifiedPage(a, &ex_vp, &geo, .{ .strict_bolt_geometry = true });
+        defer restaged.deinit();
+        try testing.expectEqual(@as(usize, 4), restaged.kv_layers.len);
+        try testing.expectEqual(@as(u32, 4), restaged.n_tokens);
+    }
+
+    // 2. MHSP v2 rec8 (`int8_g32`) host encode -> parse -> stage -> hydrateAtomic round-trip.
+    {
+        const mhsp_raw = try readLocalFile(a, dir, "positive/mhsp_v2_int8_g32.mhsp");
+        defer a.free(mhsp_raw);
+        var orig_c: mk.mk_mhsp_page_t = undefined;
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mhsp_decode(mhsp_raw.ptr, mhsp_raw.len, &orig_c));
+        defer mk.mk_mhsp_page_free(&orig_c);
+
+        const qwen_geo: mongrelkv.ModelGeometry = .{ .arch = .qwen4_hybrid, .model_type = "qwen4_exp" };
+        var vp: security.VerifiedPage = .{
+            .bytes = mhsp_raw,
+            .crc32 = security.computeCrc32(mhsp_raw),
+            .sha256_hex = security.computeSha256Hex(mhsp_raw),
+        };
+        var staged = try page_mod.stageVerifiedPage(a, &vp, &qwen_geo, .{});
+        defer staged.deinit();
+
+        const encoded = try page_mod.encodeMhspFromHost(a, .{
+            .meta = .{
+                .n_pos = orig_c.envelope.n_pos,
+                .tmax = orig_c.envelope.tmax,
+                .model_fingerprint = orig_c.envelope.model_fingerprint,
+                .tokenizer_fingerprint = orig_c.envelope.tokenizer_fingerprint,
+                .adapter_fingerprint = orig_c.envelope.adapter_fingerprint,
+                .prefix_token_sha256 = orig_c.envelope.prefix_token_sha256,
+                .recurrent_quant = .int8_g32,
+                .kv_type = @enumFromInt(orig_c.header.kv_type),
+            },
+            .header = orig_c.header,
+            .kv_layers = staged.kv_layers,
+            .qsa_indexers = staged.qsa_indexers,
+            .recurrent_layers = staged.recurrent_layers,
+            .ple_conv_f32 = staged.ple_conv_f32,
+            .tok_hist = staged.tok_hist,
+            .last_h_nextn_f32 = staged.last_h_nextn_f32,
+        });
+        defer a.free(encoded);
+        try testing.expect(encoded.len > mk.MK_HYBRID_ENVELOPE_BYTES);
+
+        var ex_vp: security.VerifiedPage = .{
+            .bytes = encoded,
+            .crc32 = security.computeCrc32(encoded),
+            .sha256_hex = security.computeSha256Hex(encoded),
+        };
+        var restaged = try page_mod.stageVerifiedPage(a, &ex_vp, &qwen_geo, .{});
+        defer restaged.deinit();
+        try testing.expectEqual(page_mod.PageFormat.mhsp, restaged.format);
+        try testing.expectEqual(@as(u16, 2), restaged.version);
+        try testing.expectEqual(staged.kv_layers.len, restaged.kv_layers.len);
+        try testing.expectEqual(staged.recurrent_layers.len, restaged.recurrent_layers.len);
+    }
+
+    // 3. CHSP v2 rec8 (`int8_g32`) host encode -> parse -> stage -> hydrateAtomic round-trip.
+    {
+        const chsp_raw = try readLocalFile(a, dir, "positive/chsp_v2_int8_g32.chsp");
+        defer a.free(chsp_raw);
+        var orig_c: mk.mk_chsp_page_t = undefined;
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_chsp_decode(chsp_raw.ptr, chsp_raw.len, &orig_c));
+        defer mk.mk_chsp_page_free(&orig_c);
+
+        const cascade_geo: mongrelkv.ModelGeometry = .{ .arch = .nemotron_h_cascade, .model_type = "nemotron_h" };
+        var vp: security.VerifiedPage = .{
+            .bytes = chsp_raw,
+            .crc32 = security.computeCrc32(chsp_raw),
+            .sha256_hex = security.computeSha256Hex(chsp_raw),
+        };
+        var staged = try page_mod.stageVerifiedPage(a, &vp, &cascade_geo, .{});
+        defer staged.deinit();
+
+        const pos_contract = if (orig_c.header.position_contract != null) orig_c.header.position_contract[0..orig_c.header.position_contract_len] else "";
+        const layer_pattern = if (orig_c.header.layer_pattern != null) orig_c.header.layer_pattern[0..orig_c.header.layer_pattern_len] else "";
+        const encoded = try page_mod.encodeChspFromHost(a, .{
+            .meta = .{
+                .n_pos = orig_c.envelope.n_pos,
+                .tmax = orig_c.envelope.tmax,
+                .model_fingerprint = orig_c.envelope.model_fingerprint,
+                .tokenizer_fingerprint = orig_c.envelope.tokenizer_fingerprint,
+                .adapter_fingerprint = orig_c.envelope.adapter_fingerprint,
+                .prefix_token_sha256 = orig_c.envelope.prefix_token_sha256,
+                .recurrent_quant = .int8_g32,
+                .kv_type = @enumFromInt(orig_c.header.kv_type),
+            },
+            .header = orig_c.header,
+            .position_contract = pos_contract,
+            .layer_pattern = layer_pattern,
+            .recurrent_layers = staged.recurrent_layers,
+            .kv_layers = staged.kv_layers,
+            .last_hidden_f32 = staged.last_hidden_f32,
+        });
+        defer a.free(encoded);
+        try testing.expectEqual(chsp_raw.len, encoded.len);
+
+        var ex_vp: security.VerifiedPage = .{
+            .bytes = encoded,
+            .crc32 = security.computeCrc32(encoded),
+            .sha256_hex = security.computeSha256Hex(encoded),
+        };
+        var restaged = try page_mod.stageVerifiedPage(a, &ex_vp, &cascade_geo, .{});
+        defer restaged.deinit();
+        try testing.expectEqual(page_mod.PageFormat.chsp, restaged.format);
+        try testing.expectEqual(@as(u16, 2), restaged.version);
+        try testing.expectEqual(@as(u32, 0), restaged.chsp_rope_dim);
+        try testing.expectEqual(staged.recurrent_layers.len, restaged.recurrent_layers.len);
+        try testing.expectEqual(staged.kv_layers.len, restaged.kv_layers.len);
+    }
+}
+
+test "mongrelkv security & geometry hardening: capabilities, full-global/all-or-zero SWA, looped Qwen4, completions system_prompt, thinking bypasses" {
+    const a = testing.allocator;
+    const dir = (try findConformanceDir(a)) orelse return error.SkipZigTest;
+    defer a.free(dir);
+
+    // 1. Dynamic capabilities (Bolt Gemma4, Qwen4, Cascade 3, generic 8-layer Transformer, looped Qwen4).
+    {
+        const bolt_caps = page_mod.describeCapabilities(&boltE4bGeometry());
+        try testing.expect(bolt_caps.supports_mkkv and !bolt_caps.supports_mhsp and !bolt_caps.supports_chsp);
+        try testing.expect(bolt_caps.supports_inject and bolt_caps.supports_extract);
+        try testing.expectEqual(@as(u32, 24), bolt_caps.concrete_layers);
+        try testing.expectEqual(@as(u32, 4), bolt_caps.global_attn_layers);
+        try testing.expectEqual(@as(u32, 20), bolt_caps.sliding_attn_layers);
+
+        const qwen_layers = [_]page_mod.LayerSpec{ .{ .kind = .gdn }, .{ .kind = .full } };
+        const qwen_geo: mongrelkv.ModelGeometry = .{ .arch = .qwen4_hybrid, .num_hidden_layers = 2, .layers = &qwen_layers, .ple_conv_k = 3 };
+        const qwen_caps = page_mod.describeCapabilities(&qwen_geo);
+        try testing.expect(!qwen_caps.supports_mkkv and qwen_caps.supports_mhsp and !qwen_caps.supports_chsp);
+        try testing.expectEqual(@as(u32, 1), qwen_caps.gdn_layers);
+        try testing.expectEqual(@as(u32, 1), qwen_caps.global_attn_layers);
+
+        var looped_qwen = qwen_geo;
+        looped_qwen.is_looped = true;
+        const looped_caps = page_mod.describeCapabilities(&looped_qwen);
+        try testing.expect(!looped_caps.supports_mhsp and !looped_caps.supports_inject);
+
+        const cascade_layers = [_]page_mod.LayerSpec{ .{ .kind = .mamba2 }, .{ .kind = .mamba2 }, .{ .kind = .full } };
+        const cascade_geo: mongrelkv.ModelGeometry = .{ .arch = .nemotron_h_cascade, .num_hidden_layers = 3, .layers = &cascade_layers };
+        const cascade_caps = page_mod.describeCapabilities(&cascade_geo);
+        try testing.expect(!cascade_caps.supports_mkkv and !cascade_caps.supports_mhsp and cascade_caps.supports_chsp);
+        try testing.expectEqual(@as(u32, 2), cascade_caps.mamba2_layers);
+        try testing.expectEqual(@as(u32, 1), cascade_caps.global_attn_layers);
+    }
+
+    // 2. Partial SWA scope (`fa_plus_22`: 4 global + 1 SWA out of 20 SWA) MUST fail closed on all-or-zero SWA coverage!
+    {
+        const raw_local = try readLocalFile(a, dir, "positive/mkkv_v1_fa_plus_22_int4.mkkv");
+        defer a.free(raw_local);
+        var vp_local: security.VerifiedPage = .{
+            .bytes = raw_local,
+            .crc32 = security.computeCrc32(raw_local),
+            .sha256_hex = security.computeSha256Hex(raw_local),
+        };
+        const geo = boltE4bGeometry();
+        try testing.expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp_local, &geo, .{}));
+    }
+
+    // 3. Partial global coverage (42-layer model with 0 kv-shared layers -> 7 globals, page only has 4) MUST fail closed!
+    {
+        const raw = try readLocalFile(a, dir, "positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+        defer a.free(raw);
+        var vp: security.VerifiedPage = .{
+            .bytes = raw,
+            .crc32 = security.computeCrc32(raw),
+            .sha256_hex = security.computeSha256Hex(raw),
+        };
+        var partial_geo = boltE4bGeometry();
+        partial_geo.num_kv_shared_layers = 0; // 7 globals (5,11,17,23,29,35,41) vs 4 in page
+        try testing.expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp, &partial_geo, .{}));
+    }
+
+    // 4. Looped Qwen4 MUST fail closed on MHSP staging.
+    {
+        const mhsp_raw = try readLocalFile(a, dir, "positive/mhsp_v2_int8_g32.mhsp");
+        defer a.free(mhsp_raw);
+        var vp: security.VerifiedPage = .{
+            .bytes = mhsp_raw,
+            .crc32 = security.computeCrc32(mhsp_raw),
+            .sha256_hex = security.computeSha256Hex(mhsp_raw),
+        };
+        const looped_geo: mongrelkv.ModelGeometry = .{ .arch = .qwen4_hybrid, .is_looped = true };
+        try testing.expectError(error.UnsupportedArchitecture, page_mod.stageVerifiedPage(a, &vp, &looped_geo, .{}));
+    }
+
+    // 5. `/v1/completions` MUST unconditionally reject `system_prompt_sha256` (even when it equals `sha256("")`)!
+    {
+        const pos_dir = try std.fmt.allocPrint(a, "{s}/positive", .{dir});
+        defer a.free(pos_dir);
+        const sec_dir = try std.fmt.allocPrint(a, "{s}/security", .{dir});
+        defer a.free(sec_dir);
+        const allowed = [_][]const u8{ sec_dir, pos_dir };
+        const key_copy = try a.dupe(u8, "mongrelkv-conformance-bundle-key");
+        defer a.free(key_copy);
+        const lcfg: mongrelkv.LaunchConfig = .{ .arena = .init(a), .allowed_dirs = &allowed, .hmac_key = key_copy };
+        const geo = boltE4bGeometry();
+
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"bound_page.mkkv\",\"prompt\":\"hello\"}", .{});
+        defer p.deinit();
+        var prep: ?*mongrelkv.PreparedRequest = null;
+        const rej = mongrelkv.request.prepareForRequestWithEndpoint(a, p.value.object, &lcfg, &geo, sec_dir, false, false, true, &prep) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u32, 400), rej.code);
+        try testing.expect(prep == null);
+
+        // Even explicit `sha256("")` on `/v1/completions` must fail closed!
+        const empty_sha = security.computeSha256Hex("");
+        const body_empty = try std.fmt.allocPrint(a, "{{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"mongrel_kv_system_prompt_sha256\":\"{s}\"}}", .{empty_sha});
+        defer a.free(body_empty);
+        const p2 = try std.json.parseFromSlice(std.json.Value, a, body_empty, .{});
+        defer p2.deinit();
+        const no_hmac: mongrelkv.LaunchConfig = .{ .arena = .init(a), .allowed_dirs = &allowed };
+        const rej2 = mongrelkv.request.prepareForRequestWithEndpoint(a, p2.value.object, &no_hmac, &geo, null, false, false, true, &prep) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u32, 400), rej2.code);
+        try testing.expect(prep == null);
+    }
+
+    // 6. All thinking / reasoning / effort / budget / output_config / preserve_thinking bypasses MUST fail closed!
+    {
+        const pos_dir = try std.fmt.allocPrint(a, "{s}/positive", .{dir});
+        defer a.free(pos_dir);
+        const allowed = [_][]const u8{pos_dir};
+        const no_hmac: mongrelkv.LaunchConfig = .{ .arena = .init(a), .allowed_dirs = &allowed };
+        const geo = boltE4bGeometry();
+        const bypasses = [_][]const u8{
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking\":{}}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":1024}}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning\":{}}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning\":{\"effort\":\"low\"}}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning\":{\"enabled\":true}}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning\":{\"budget_tokens\":512}}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"output_config\":{\"effort\":\"high\"}}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning_effort\":\"medium\"}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"effort\":\"low\"}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking_budget_tokens\":256}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"preserve_thinking\":true}",
+            "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":\"not-an-object\"}",
+        };
+        for (bypasses) |body| {
+            const p = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer p.deinit();
+            var prep: ?*mongrelkv.PreparedRequest = null;
+            const rej = mongrelkv.request.prepareForRequest(a, p.value.object, &no_hmac, &geo, null, false, false, &prep) orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(@as(u32, 400), rej.code);
+            try testing.expect(prep == null);
+        }
     }
 }

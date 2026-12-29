@@ -20,12 +20,24 @@ pub const RopeStyle = page.RopeStyle;
 pub const LayerSpec = page.LayerSpec;
 pub const ArchFamily = page.ArchFamily;
 pub const ModelGeometry = page.ModelGeometry;
+pub const Capabilities = page.Capabilities;
+pub const describeCapabilities = page.describeCapabilities;
 pub const HydrateError = page.HydrateError;
 pub const StagedKvLayer = page.StagedKvLayer;
 pub const StagedQsaIndexer = page.StagedQsaIndexer;
 pub const StagedRecurrentLayer = page.StagedRecurrentLayer;
 pub const StagedHydration = page.StagedHydration;
 pub const StageOptions = page.StageOptions;
+pub const MkkvQuantKind = page.MkkvQuantKind;
+pub const MkkvExtractLayer = page.MkkvExtractLayer;
+pub const HybridRecurrentQuant = page.HybridRecurrentQuant;
+pub const HybridKvType = page.HybridKvType;
+pub const HybridEnvelopeMeta = page.HybridEnvelopeMeta;
+pub const MhspExtractInput = page.MhspExtractInput;
+pub const ChspExtractInput = page.ChspExtractInput;
+pub const encodeMkkvFromBhtd = page.encodeMkkvFromBhtd;
+pub const encodeMhspFromHost = page.encodeMhspFromHost;
+pub const encodeChspFromHost = page.encodeChspFromHost;
 pub const LaunchConfig = request.LaunchConfig;
 pub const Rejection = request.Rejection;
 pub const PreparedRequest = request.PreparedRequest;
@@ -224,5 +236,43 @@ pub const CpuReferenceCache = struct {
             self.recurrent[staged.ple_layer_id].initialized = true;
         }
         self.step = staged.pos_offset + staged.n_tokens;
+    }
+
+    /// Extract all populated global layers of `CpuReferenceCache` into canonical `.mkkv` v1/v2 bytes.
+    pub fn extractMkkv(
+        self: *const CpuReferenceCache,
+        allocator: std.mem.Allocator,
+        version: u16,
+        scope: @import("mongrelkv_c").mk_mkkv_scope_t,
+        default_quant: MkkvQuantKind,
+        last_layer_q8: bool,
+        strict_bolt_geometry: bool,
+    ) ![]u8 {
+        var list: std.ArrayList(MkkvExtractLayer) = .empty;
+        defer list.deinit(allocator);
+        var n_tokens: u32 = 0;
+        var n_kv_heads: u16 = 0;
+        for (self.layers, 0..) |l, li| {
+            if (!l.initialized) continue;
+            if (n_tokens == 0) {
+                n_tokens = l.offset;
+                n_kv_heads = @intCast(l.n_kv_heads);
+            } else if (l.offset != n_tokens or l.n_kv_heads != n_kv_heads) {
+                return error.GeometryMismatch;
+            }
+            try list.append(allocator, .{
+                .layer_id = @intCast(li),
+                .head_dim = @intCast(l.head_dim),
+                .is_global = l.is_global,
+                .quant = default_quant,
+                .k_bhtd = l.k_bhtd.items,
+                .v_bhtd = l.v_bhtd.items,
+            });
+        }
+        if (list.items.len == 0) return error.GeometryMismatch;
+        if (version == 2 and last_layer_q8) {
+            list.items[list.items.len - 1].quant = .int8_g32;
+        }
+        return encodeMkkvFromBhtd(allocator, version, scope, default_quant, n_tokens, n_kv_heads, list.items, strict_bolt_geometry);
     }
 };

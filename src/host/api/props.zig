@@ -33,6 +33,7 @@ const sendResponse = @import("../http/respond.zig").sendResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const glp_stack = @import("../../sdk/weights/glp.zig");
+const mongrelkv_api = @import("mongrelkv.zig");
 const generation_settings = @import("generation_settings.zig");
 const sampling = @import("sampling.zig");
 
@@ -446,7 +447,10 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, glp_json, build_options.version, plugins_json, registryGeneration() });
+    const mk_launch: ?*const mongrelkv_api.LaunchConfig = if (http_server.g_mongrel_kv) |*c| c else null;
+    const mongrelkv_json = try mongrelkv_api.propsJson(allocator, config, lm.engineBacked(), mk_launch);
+    defer allocator.free(mongrelkv_json);
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, glp_json, mongrelkv_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|

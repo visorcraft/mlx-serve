@@ -105,8 +105,141 @@ fn appendTextValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v: std
     }
 }
 
-/// Fail-closed validation and Phase-1 CPU staging of a request body.
-/// Returns `null` with `out_prepared.* == null` when the request carries no MongrelKV fields (zero overhead when disabled).
+fn isDisabledEffortString(s: []const u8) bool {
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(t, "none") or std.ascii.eqlIgnoreCase(t, "off");
+}
+
+fn rejectThinkingAndReasoningControls(root: std.json.ObjectMap) ?Rejection {
+    // 1. Top-level `enable_thinking` and `preserve_thinking`
+    if (root.get("enable_thinking")) |et| switch (et) {
+        .null => {},
+        .bool => |b| if (b) return .{ .msg = "'enable_thinking' must be false when hydrating a MongrelKV page" },
+        else => return .{ .msg = "'enable_thinking' must be boolean false when hydrating a MongrelKV page" },
+    };
+    if (root.get("preserve_thinking")) |pt| switch (pt) {
+        .null => {},
+        .bool => |b| if (b) return .{ .msg = "'preserve_thinking' must be false when hydrating a MongrelKV page" },
+        else => return .{ .msg = "'preserve_thinking' must be boolean false when hydrating a MongrelKV page" },
+    };
+
+    // 2. Top-level effort & budget controls
+    const effort_keys = [_][]const u8{ "reasoning_effort", "effort" };
+    for (effort_keys) |k| {
+        if (root.get(k)) |v| switch (v) {
+            .null => {},
+            .string => |s| if (!isDisabledEffortString(s))
+                return .{ .msg = "Reasoning/thinking effort must be disabled when hydrating a MongrelKV page" },
+            else => return .{ .msg = "Reasoning/thinking effort must be disabled when hydrating a MongrelKV page" },
+        };
+    }
+    const budget_keys = [_][]const u8{
+        "reasoning_max_tokens",
+        "reasoning_budget",
+        "thinking_budget",
+        "thinking_token_budget",
+        "thinking_budget_tokens",
+        "max_thinking_tokens",
+        "budget_tokens",
+    };
+    for (budget_keys) |k| {
+        if (root.get(k)) |v| {
+            if (v != .null) return .{ .msg = "Thinking/reasoning token budgets are forbidden when hydrating a MongrelKV page" };
+        }
+    }
+
+    // 3. `chat_template_kwargs` MUST be a JSON object (if present and non-null) with all thinking controls disabled.
+    if (root.get("chat_template_kwargs")) |ctk| switch (ctk) {
+        .null => {},
+        .object => |obj| {
+            if (obj.get("enable_thinking")) |et| switch (et) {
+                .null => {},
+                .bool => |b| if (b) return .{ .msg = "'chat_template_kwargs.enable_thinking' must be false when hydrating a MongrelKV page" },
+                else => return .{ .msg = "'chat_template_kwargs.enable_thinking' must be boolean false when hydrating a MongrelKV page" },
+            };
+            if (obj.get("preserve_thinking")) |pt| switch (pt) {
+                .null => {},
+                .bool => |b| if (b) return .{ .msg = "'chat_template_kwargs.preserve_thinking' must be false when hydrating a MongrelKV page" },
+                else => return .{ .msg = "'chat_template_kwargs.preserve_thinking' must be boolean false when hydrating a MongrelKV page" },
+            };
+            for (effort_keys) |k| {
+                if (obj.get(k)) |v| switch (v) {
+                    .null => {},
+                    .string => |s| if (!isDisabledEffortString(s))
+                        return .{ .msg = "'chat_template_kwargs' reasoning effort must be disabled when hydrating a MongrelKV page" },
+                    else => return .{ .msg = "'chat_template_kwargs' reasoning effort must be disabled when hydrating a MongrelKV page" },
+                };
+            }
+            for (budget_keys) |k| {
+                if (obj.get(k)) |v| {
+                    if (v != .null) return .{ .msg = "'chat_template_kwargs' thinking/reasoning budget is forbidden with MongrelKV" };
+                }
+            }
+        },
+        else => return .{ .msg = "'chat_template_kwargs' must be a JSON object when hydrating a MongrelKV page" },
+    };
+
+    // 4. Anthropic `thinking` object: fail closed unless null, false, or `{"type":"disabled"}` with NO budget.
+    if (root.get("thinking")) |tv| switch (tv) {
+        .null => {},
+        .bool => |b| if (b) return .{ .msg = "Thinking mode cannot be enabled when hydrating a MongrelKV page" },
+        .object => |obj| {
+            const tt = obj.get("type") orelse return .{ .msg = "'thinking' object must explicitly set type=\"disabled\" when hydrating a MongrelKV page" };
+            if (tt != .string or !std.ascii.eqlIgnoreCase(std.mem.trim(u8, tt.string, " \t\r\n"), "disabled")) {
+                return .{ .msg = "Thinking mode cannot be enabled when hydrating a MongrelKV page" };
+            }
+            if (obj.get("budget_tokens")) |bt| {
+                if (bt != .null) return .{ .msg = "'thinking.budget_tokens' is forbidden when hydrating a MongrelKV page" };
+            }
+        },
+        else => return .{ .msg = "'thinking' must be disabled when hydrating a MongrelKV page" },
+    };
+
+    // 5. Responses/OpenAI `reasoning` object: fail closed on empty `{}`, enabled!=false, non-disabled effort, or budget.
+    if (root.get("reasoning")) |rv| switch (rv) {
+        .null => {},
+        .bool => |b| if (b) return .{ .msg = "Reasoning mode cannot be enabled when hydrating a MongrelKV page" },
+        .object => |obj| {
+            if (obj.count() == 0) return .{ .msg = "Empty 'reasoning' object is forbidden when hydrating a MongrelKV page" };
+            if (obj.get("enabled")) |en| switch (en) {
+                .null => {},
+                .bool => |b| if (b) return .{ .msg = "'reasoning.enabled' must be false when hydrating a MongrelKV page" },
+                else => return .{ .msg = "'reasoning.enabled' must be boolean false when hydrating a MongrelKV page" },
+            };
+            if (obj.get("effort")) |ef| switch (ef) {
+                .null => {},
+                .string => |s| if (!isDisabledEffortString(s))
+                    return .{ .msg = "'reasoning.effort' must be disabled when hydrating a MongrelKV page" },
+                else => return .{ .msg = "'reasoning.effort' must be disabled when hydrating a MongrelKV page" },
+            };
+            if (obj.get("max_tokens")) |mt| {
+                if (mt != .null) return .{ .msg = "'reasoning.max_tokens' is forbidden when hydrating a MongrelKV page" };
+            }
+            if (obj.get("budget_tokens")) |bt| {
+                if (bt != .null) return .{ .msg = "'reasoning.budget_tokens' is forbidden when hydrating a MongrelKV page" };
+            }
+        },
+        else => return .{ .msg = "'reasoning' must be disabled when hydrating a MongrelKV page" },
+    };
+
+    // 6. Anthropic `output_config.effort` / `output_config.thinking`
+    if (root.get("output_config")) |ocv| switch (ocv) {
+        .null => {},
+        .object => |obj| {
+            if (obj.get("effort")) |ef| switch (ef) {
+                .null => {},
+                .string => |s| if (!isDisabledEffortString(s))
+                    return .{ .msg = "'output_config.effort' must be disabled when hydrating a MongrelKV page" },
+                else => return .{ .msg = "'output_config.effort' must be disabled when hydrating a MongrelKV page" },
+            };
+        },
+        else => {},
+    };
+
+    return null;
+}
+
+/// Fail-closed validation and Phase-1 CPU staging of a request body (defaults to `is_completions = false`).
 pub fn prepareForRequest(
     allocator: std.mem.Allocator,
     root: std.json.ObjectMap,
@@ -115,6 +248,34 @@ pub fn prepareForRequest(
     model_dir: ?[]const u8,
     is_embedded_engine: bool,
     has_media: bool,
+    out_prepared: *?*PreparedRequest,
+) ?Rejection {
+    return prepareForRequestWithEndpoint(
+        allocator,
+        root,
+        launch_cfg,
+        geo,
+        model_dir,
+        is_embedded_engine,
+        has_media,
+        false,
+        out_prepared,
+    );
+}
+
+/// Fail-closed validation and Phase-1 CPU staging of a request body with explicit endpoint classification.
+/// On `/v1/completions` (`is_completions == true`), ANY `system_prompt_sha256` requirement (in policy,
+/// request, or verified manifest — even `sha256("")`) is unconditionally rejected because `/v1/completions`
+/// carries no structured system-prompt role.
+pub fn prepareForRequestWithEndpoint(
+    allocator: std.mem.Allocator,
+    root: std.json.ObjectMap,
+    launch_cfg: ?*const LaunchConfig,
+    geo: *const page_mod.ModelGeometry,
+    model_dir: ?[]const u8,
+    is_embedded_engine: bool,
+    has_media: bool,
+    is_completions: bool,
     out_prepared: *?*PreparedRequest,
 ) ?Rejection {
     out_prepared.* = null;
@@ -159,25 +320,7 @@ pub fn prepareForRequest(
         return .{ .msg = "Non-zero 'mongrel_kv_pos_offset' is not supported with multimodal inputs" };
     }
 
-    if (root.get("enable_thinking")) |et| switch (et) {
-        .null => {},
-        .bool => |b| if (b) return .{ .msg = "'enable_thinking' must be false when hydrating a MongrelKV page" },
-        else => return .{ .msg = "'enable_thinking' must be boolean false when hydrating a MongrelKV page" },
-    };
-    if (root.get("chat_template_kwargs")) |ctk| if (ctk == .object) {
-        if (ctk.object.get("enable_thinking")) |et| switch (et) {
-            .null => {},
-            .bool => |b| if (b) return .{ .msg = "'chat_template_kwargs.enable_thinking' must be false when hydrating a MongrelKV page" },
-            else => return .{ .msg = "'chat_template_kwargs.enable_thinking' must be boolean false when hydrating a MongrelKV page" },
-        };
-    };
-    if (root.get("thinking")) |tv| if (tv == .object) {
-        if (tv.object.get("type")) |tt| if (tt == .string) {
-            if (std.mem.eql(u8, tt.string, "enabled") or std.mem.eql(u8, tt.string, "adaptive")) {
-                return .{ .msg = "Thinking mode cannot be enabled when hydrating a MongrelKV page" };
-            }
-        };
-    };
+    if (rejectThinkingAndReasoningControls(root)) |rej| return rej;
 
     const tenant_id: []const u8 = if (req_tenant) |tv| switch (tv) {
         .string => |s| s,
@@ -285,6 +428,12 @@ pub fn prepareForRequest(
     };
     defer verified.deinit(allocator);
 
+    // Unconditionally reject `system_prompt_sha256` on `/v1/completions` (even when it equals `sha256("")`)
+    // because `/v1/completions` carries no structured system-prompt role (`spec/SECURITY.md` §2.1).
+    if (is_completions and (verified.system_prompt_sha256 != null or policy.expected_system_prompt_sha256 != null)) {
+        return .{ .msg = "MongrelKV pages binding system_prompt_sha256 cannot be used on /v1/completions; use /v1/chat/completions, /v1/messages, or /v1/responses" };
+    }
+
     // If the verified manifest binds a `system_prompt_sha256`, verify it also matches the effective request system prompt.
     if (verified.system_prompt_sha256) |manifest_sys| {
         const eff_sys = extractEffectiveSystemPrompt(allocator, root) catch
@@ -297,6 +446,10 @@ pub fn prepareForRequest(
         }
     }
 
+    if (has_media and verified.captured_token_origin != 0) {
+        return .{ .msg = "Non-zero manifest captured_token_origin is not supported with multimodal inputs" };
+    }
+
     var staged = page_mod.stageVerifiedPage(allocator, &verified, geo, .{
         .pos_offset = pos_offset,
         .tenant_id = tenant_id,
@@ -304,6 +457,10 @@ pub fn prepareForRequest(
         return .{ .msg = hydrateErrorMessage(err) };
     };
     errdefer staged.deinit();
+
+    if (has_media and staged.format != .mkkv) {
+        return .{ .msg = "Hybrid MHSP/CHSP state pages are not supported with multimodal inputs" };
+    }
 
     const prep = allocator.create(PreparedRequest) catch return .{ .msg = "Out of memory staging MongrelKV page" };
     prep.* = .{

@@ -255,8 +255,22 @@ fn tryReadConfinedSibling(
 }
 
 /// Strict parser for `mindfall_base_fingerprint.json` (and embedded `base_fingerprint` manifest object).
-/// Non-boolean `is_oscar_rv_folded` (e.g. `"false"`) and unknown schema versions fail closed.
+/// Closed-schema: rejects unknown keys, unknown schema versions, and non-boolean `is_oscar_rv_folded`.
 pub fn parseBaseFingerprintObject(obj: std.json.ObjectMap) SecurityError!BaseFingerprint {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const k = entry.key_ptr.*;
+        if (!std.mem.eql(u8, k, "schema") and
+            !std.mem.eql(u8, k, "base_model_name_or_path") and
+            !std.mem.eql(u8, k, "vo_basis_sha256") and
+            !std.mem.eql(u8, k, "is_oscar_rv_folded") and
+            !std.mem.eql(u8, k, "rotation_kind") and
+            !std.mem.eql(u8, k, "rotation_layers") and
+            !std.mem.eql(u8, k, "rotation_sha256"))
+        {
+            return error.InvalidBaseFingerprint;
+        }
+    }
     var out: BaseFingerprint = .{};
     if (obj.get("schema")) |v| switch (v) {
         .null => {},
@@ -302,20 +316,24 @@ pub fn parseBaseFingerprintObject(obj: std.json.ObjectMap) SecurityError!BaseFin
     return out;
 }
 
-/// Parse a standalone `mindfall_base_fingerprint.json` file from a directory using confined POSIX I/O.
+/// Parse a standalone `mindfall_base_fingerprint.json` file from a directory using confined POSIX I/O
+/// and canonical `mk_base_fingerprint_parse` closed-schema validation.
 pub fn readBaseFingerprintFromDir(allocator: std.mem.Allocator, dir: []const u8) SecurityError!?struct {
     vo_basis_sha256: ?[64]u8,
     is_oscar_rv_folded: ?bool,
 } {
     const raw = (try tryReadConfinedSibling(allocator, dir, BASE_FINGERPRINT_FILENAME, MAX_MANIFEST_BYTES)) orelse return null;
     defer allocator.free(raw);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidBaseFingerprint;
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidBaseFingerprint;
-    const fp = try parseBaseFingerprintObject(parsed.value.object);
+    var c_fp: mk.mk_base_fingerprint_t = undefined;
+    const st = mk.mk_base_fingerprint_parse(raw.ptr, raw.len, 0, &c_fp);
+    if (st != mk.MK_OK) return error.InvalidBaseFingerprint;
+    defer mk.mk_base_fingerprint_free(&c_fp);
     return .{
-        .vo_basis_sha256 = if (fp.vo_basis_sha256) |s| try normalizeHex64(s) else null,
-        .is_oscar_rv_folded = fp.is_oscar_rv_folded,
+        .vo_basis_sha256 = if (c_fp.has_vo_basis_sha256 != 0 and c_fp.vo_basis_sha256.ptr != null)
+            try normalizeHex64(c_fp.vo_basis_sha256.ptr[0..c_fp.vo_basis_sha256.len])
+        else
+            null,
+        .is_oscar_rv_folded = if (c_fp.has_is_oscar_rv_folded != 0) (c_fp.is_oscar_rv_folded != 0) else null,
     };
 }
 
@@ -468,9 +486,15 @@ pub fn verifyPageAndManifest(
     out.captured_token_origin = info.captured_token_origin;
 
     // Combined `.raw` + latent checksum enforcement (`spec/SECURITY.md` §1.1).
+    // When HMAC authentication is enabled, `.raw` sidecar binding (`content_hash` + `checksum`) is mandatory
+    // so an attacker cannot swap a different page behind a validly-signed manifest.
     const has_content_hash = info.content_hash != null and info.content_hash.?.len > 0;
     const has_checksum = info.checksum != null and info.checksum.?.len > 0;
-    if (has_content_hash or has_checksum) {
+    const require_binding = policy.hmac_key != null;
+    if (require_binding and (!has_content_hash or !has_checksum)) {
+        return error.CombinedChecksumMismatch;
+    }
+    if (has_content_hash or has_checksum or require_binding) {
         const raw = raw_bytes orelse return error.MissingRawSidecar;
         if (has_content_hash) {
             const actual_raw_sha = computeSha256Hex(raw);
@@ -537,35 +561,53 @@ fn ctEqBytes(a: []const u8, b: []const u8) bool {
     return mk.mk_ct_eq(if (a.len == 0) null else a.ptr, if (b.len == 0) null else b.ptr, a.len) != 0;
 }
 
-/// Load a MongrelKV page from an allowlisted directory, automatically discovering and verifying
-/// its confined companion `.manifest.json` and `.raw` sidecars under `policy`.
+/// Load a MongrelKV page from an allowlisted directory via canonical `mk_read_confined_bundle`
+/// (single pinned parent `dirfd` with `O_NOFOLLOW | O_DIRECTORY`, eliminating root/directory TOCTOU
+/// between the page, `.manifest.json`, and `.raw` sidecars) and verify under `policy`.
 pub fn loadConfinedPage(
     allocator: std.mem.Allocator,
     req_path: []const u8,
     policy: Policy,
 ) SecurityError!VerifiedPage {
-    const read = try readFileConfined(allocator, policy.allowed_dirs, req_path, policy.max_page_bytes);
-    errdefer allocator.free(read.bytes);
+    if (policy.allowed_dirs.len == 0) return error.DiskLoadingDisabled;
+    try validatePathSyntax(req_path);
+    const max_bytes = @min(policy.max_page_bytes, MAX_PAGE_BYTES);
+    if (max_bytes == 0) return error.SizeLimitExceeded;
 
-    // Derive companion manifest and `.raw` paths relative to `req_path`.
-    const stem = stripExtension(req_path);
-    const manifest_exact = std.fmt.allocPrint(allocator, "{s}.manifest.json", .{req_path}) catch return error.OutOfMemory;
-    defer allocator.free(manifest_exact);
-    const manifest_stem = std.fmt.allocPrint(allocator, "{s}.manifest.json", .{stem}) catch return error.OutOfMemory;
-    defer allocator.free(manifest_stem);
-    const raw_stem = std.fmt.allocPrint(allocator, "{s}.raw", .{stem}) catch return error.OutOfMemory;
-    defer allocator.free(raw_stem);
+    const req_z = allocator.dupeSentinel(u8, req_path, 0) catch return error.OutOfMemory;
+    defer allocator.free(req_z);
 
-    var manifest_bytes = try tryReadConfinedSibling(allocator, read.matched_dir, manifest_exact, policy.max_manifest_bytes);
-    if (manifest_bytes == null and !std.mem.eql(u8, manifest_stem, manifest_exact)) {
-        manifest_bytes = try tryReadConfinedSibling(allocator, read.matched_dir, manifest_stem, policy.max_manifest_bytes);
+    var saw_security = false;
+    var saw_size_limit = false;
+    for (policy.allowed_dirs) |dir| {
+        if (dir.len == 0) continue;
+        if (std.mem.indexOfScalar(u8, dir, 0) != null) continue;
+        const dir_z = allocator.dupeSentinel(u8, dir, 0) catch return error.OutOfMemory;
+        defer allocator.free(dir_z);
+
+        var bundle: mk.mk_confined_bundle_t = std.mem.zeroes(mk.mk_confined_bundle_t);
+        const st = mk.mk_read_confined_bundle(dir_z.ptr, req_z.ptr, max_bytes, &bundle);
+        if (st == mk.MK_OK) {
+            defer mk.mk_confined_bundle_free(&bundle);
+            const page_copy = allocator.alloc(u8, bundle.page_len) catch return error.OutOfMemory;
+            errdefer allocator.free(page_copy);
+            if (bundle.page_len > 0) @memcpy(page_copy, bundle.page_bytes[0..bundle.page_len]);
+            const manifest_slice: ?[]const u8 = if (bundle.has_manifest != 0 and bundle.manifest_json != null)
+                bundle.manifest_json[0..bundle.manifest_len]
+            else
+                null;
+            const raw_slice: ?[]const u8 = if (bundle.has_raw != 0)
+                (if (bundle.raw_bytes != null) bundle.raw_bytes[0..bundle.raw_len] else &.{})
+            else
+                null;
+            return verifyPageAndManifest(allocator, page_copy, manifest_slice, raw_slice, policy);
+        }
+        if (st == mk.MK_ERR_SIZE_LIMIT) saw_size_limit = true;
+        if (st == mk.MK_ERR_SECURITY) saw_security = true;
     }
-    defer if (manifest_bytes) |mb| allocator.free(mb);
-
-    const raw_bytes = try tryReadConfinedSibling(allocator, read.matched_dir, raw_stem, policy.max_page_bytes);
-    defer if (raw_bytes) |rb| allocator.free(rb);
-
-    return verifyPageAndManifest(allocator, read.bytes, manifest_bytes, raw_bytes, policy);
+    if (saw_size_limit) return error.SizeLimitExceeded;
+    if (saw_security) return error.PathEscapesAllowlist;
+    return error.FileReadFailed;
 }
 
 /// Decode and verify an opt-in inline base64 page payload (`allow_inline_pages == true` required).
