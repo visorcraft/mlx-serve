@@ -8,5 +8,10 @@
         "build.zig.zon",
         "src",
     },
-    .dependencies = .{},
+    .dependencies = .{
+        .mongrelkv = .{
+            .url = "https://github.com/visorcraft/MongrelKV/archive/refs/tags/v1.0.0.tar.gz",
+            .hash = "N-V-__8AABr0KACIDV-liuBqqYbQDD2eFHQsJERhfIKEu-rp",
+        },
+    },
 }

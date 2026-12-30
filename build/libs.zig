@@ -22,15 +22,15 @@ pub fn addImageVendorSources(b: *std.Build, mod: *std.Build.Module) void {
 var mongrelkv_include_cached: ?std.Build.LazyPath = null;
 
 /// Resolve the directory containing the canonical single-header `mongrelkv.h`
-/// (`-Dmongrelkv-include=<dir>` > `MONGRELKV_INCLUDE_DIR` > sibling `../mongrelkv/c`).
+/// (`-Dmongrelkv-include=<dir>` > `MONGRELKV_INCLUDE_DIR` > `build.zig.zon` `mongrelkv` package).
 pub fn mongrelKvIncludePath(b: *std.Build) std.Build.LazyPath {
     if (mongrelkv_include_cached) |p| return p;
     const resolved: std.Build.LazyPath = if (b.option([]const u8, "mongrelkv-include", "Directory containing canonical mongrelkv.h")) |dir|
         .{ .cwd_relative = dir }
     else if (b.graph.environ_map.get("MONGRELKV_INCLUDE_DIR")) |dir|
-        if (dir.len > 0) .{ .cwd_relative = b.dupe(dir) } else b.path("../mongrelkv/c")
+        if (dir.len > 0) .{ .cwd_relative = b.dupe(dir) } else b.dependency("mongrelkv", .{}).path("MongrelKV-1.0.0/c")
     else
-        b.path("../mongrelkv/c");
+        b.dependency("mongrelkv", .{}).path("MongrelKV-1.0.0/c");
     mongrelkv_include_cached = resolved;
     return resolved;
 }
