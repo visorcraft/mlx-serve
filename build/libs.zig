@@ -28,9 +28,9 @@ pub fn mongrelKvIncludePath(b: *std.Build) std.Build.LazyPath {
     const resolved: std.Build.LazyPath = if (b.option([]const u8, "mongrelkv-include", "Directory containing canonical mongrelkv.h")) |dir|
         .{ .cwd_relative = dir }
     else if (b.graph.environ_map.get("MONGRELKV_INCLUDE_DIR")) |dir|
-        if (dir.len > 0) .{ .cwd_relative = b.dupe(dir) } else b.dependency("mongrelkv", .{}).path("MongrelKV-1.0.0/c")
+        if (dir.len > 0) .{ .cwd_relative = b.dupe(dir) } else b.dependency("mongrelkv", .{}).path("c")
     else
-        b.dependency("mongrelkv", .{}).path("MongrelKV-1.0.0/c");
+        b.dependency("mongrelkv", .{}).path("c");
     mongrelkv_include_cached = resolved;
     return resolved;
 }
