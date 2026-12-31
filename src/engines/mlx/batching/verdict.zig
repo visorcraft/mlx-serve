@@ -210,9 +210,9 @@ pub fn headExclusiveFor(
 
 /// Per-SLOT exclusivity: the model's own bit, OR a slot that drives a
 /// module-owned MTP head (`head.moduleOwned()`); per-request heads (including
-/// Qwen4's `Qwen4MtpState`) batch freely across concurrent MTP slots.
+/// Qwen4's `Qwen4MtpState`) and MongrelKV-hydrated slots batch freely across
+/// concurrent slots once hydrated into per-slot KV/SSM state.
 pub fn slotExclusiveDecode(slot: *const Slot) bool {
-    if (slot.mongrel_kv != null) return true;
     const head = slot.model.mtp;
     return headExclusiveFor(
         modelExclusiveDecode(slot.model),
@@ -871,4 +871,28 @@ test "NAX dense qwen4 S=1 bills sparse budget across the 8K boundary without pad
     // Quantized KV still follows the non-dense floor even on NAX.
     c_below.config = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
     try testing.expectEqual(@as(u32, 8192), batchKvLenOfWith(&c_below, &q4, 1));
+}
+
+test "MongrelKV hydrated slots on per-slot models do not force exclusive solo decode" {
+    const abi = @import("../../../abi/plugin.zig");
+    var table: abi.ModelTable = undefined;
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{} };
+    const xfm = try testing.allocator.create(transformer_mod.Transformer);
+    defer testing.allocator.destroy(xfm);
+    xfm.plugin = null;
+    xfm.config = .{ .plugin = &binding };
+    const lm = try testing.allocator.create(model_registry_mod.LoadedModel);
+    defer testing.allocator.destroy(lm);
+    lm.transformer = xfm;
+    lm.mtp = null;
+    const slot = try testing.allocator.create(Slot);
+    defer testing.allocator.destroy(slot);
+    slot.model = lm;
+    slot.enable_mtp = false;
+    slot.legacy_gen = null;
+    var dummy_prep: @import("../../../sdk/mongrelkv/root.zig").PreparedRequest = undefined;
+    slot.mongrel_kv = &dummy_prep;
+    try testing.expect(!slotExclusiveDecode(slot));
+    try testing.expect(!slotSingleFlight(false, slot));
+    try testing.expect(slotSingleFlight(true, slot));
 }

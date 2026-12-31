@@ -414,7 +414,7 @@ pub const Slot = struct {
             .logprobs_buf = .empty,
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
-            .skip_prefix_cache = params.prompt_logprobs or params.mongrel_kv != null,
+            .skip_prefix_cache = params.prompt_logprobs or (params.mongrel_kv != null and (params.vision_embeddings != null or params.media.len > 0 or !params.mongrel_kv.?.staged.isCompletePureAttentionMkkv())),
             .mongrel_kv = params.mongrel_kv,
             .cache_variant = if (params.mongrel_kv) |mkp|
                 (ablation_req.cacheVariant(params) ^ mkp.staged.cache_variant) | 1
@@ -501,6 +501,7 @@ pub const Slot = struct {
     /// What this request will ask its prefix cache for once it runs; null when it will not look there.
     pub fn cacheLookup(self: *const Slot) ?prefix_cache_mod.HotPrefixCache.Lookup {
         if (self.prefix_cache == null or self.skip_prefix_cache or self.cancelled.load(.acquire)) return null;
+        if (self.mongrel_kv != null) return null;
         const binding = if (self.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.forVariant(xfm, self.cache_variant) else null;
         return .{ .ids = self.full_prompt, .binding = binding, .has_tools = self.has_tools, .media = self.media, .media_rows = self.vision_embeddings, .quant_config = self.cache.config, .hybrid = self.ssm_entries != null };
     }

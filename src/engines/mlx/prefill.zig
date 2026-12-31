@@ -51,6 +51,7 @@ const finish_mod = @import("finish.zig");
 const scheduler_mod = @import("scheduler.zig");
 const billedKvBits = @import("admission/bills.zig").billedKvBits;
 const intree = @import("plugin/intree.zig");
+const mongrelkv = @import("../../sdk/mongrelkv/root.zig");
 const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 
 /// Hands the plugin `prompt`, the slot's prompt or a start of it, of which its state holds the first `n` tokens.
@@ -434,6 +435,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // per-request, so prefix matching would reuse stale features.
     var prefill_tokens: []const u32 = slot.full_prompt;
     var hot_matched: u32 = 0;
+    var mk_hot_matched: usize = 0;
     // Are the restored rows the slot's own? A RAM checkout or a disk restore both credit them.
     var hot_checked_out: bool = false;
     // Past 0, the restored module state took its entry over and holds this many tokens before it regrows.
@@ -478,9 +480,25 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     }
     if (module_binding == null) if (slot.prefix_cache) |hc| {
-        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and respellPrompt(slot, hc, xfm_ptr))
+        if (hot_matched == 0 and slot.mongrel_kv == null and !slot.sampling.repeats() and !slot.skip_prefix_cache and respellPrompt(slot, hc, xfm_ptr))
             prefill_tokens = slot.full_prompt;
         {
+            var mk_salted_key: []u32 = &.{};
+            defer if (mk_salted_key.len > 0) slot.allocator.free(mk_salted_key);
+            const lookup_prompt: []const u32 = if (!slot.skip_prefix_cache) blk_lk: {
+                if (slot.mongrel_kv) |mk_req| {
+                    mk_salted_key = mongrelkv.buildSaltedPrefixKey(
+                        slot.allocator,
+                        slot.full_prompt,
+                        mk_req.staged.pos_offset,
+                        mk_req.staged.n_tokens,
+                        &mk_req.pinned_sha256,
+                    ) catch break :blk_lk slot.full_prompt;
+                    break :blk_lk mk_salted_key;
+                }
+                break :blk_lk slot.full_prompt;
+            } else slot.full_prompt;
+            const skip_lookup = slot.skip_prefix_cache or (slot.mongrel_kv != null and mk_salted_key.len == 0);
             // Only build a restore target when this request will actually
             // draft — a non-dflash turn leaves the payload in the entry for
             // the next one that does.
@@ -510,18 +528,31 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 &slot.moe_seq_offset,
                 slot.ssm_entries,
                 xfm_ptr.s,
-                slot.full_prompt,
+                lookup_prompt,
                 slot.has_tools,
                 slot.media,
                 if (dfl_target) |*dc| .{ .cache = &dc.cache, .base_pos = &dfl_base } else null,
                 if (mtp_kv) |k| .{ .cache = k, .base_pos = &mtp_base, .head = mtp_head, .tail_hidden = &mtp_tail } else null,
                 @intFromPtr(slot),
-                slot.skip_prefix_cache,
+                skip_lookup,
             ) catch |err| blk: {
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{@errorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
             };
-            if (lookup.matched > 0 and lookup.matched <= slot.full_prompt.len) {
+            if (slot.mongrel_kv) |mk_req| {
+                if (lookup.matched > 0 and lookup.matched <= lookup_prompt.len) {
+                    mk_hot_matched = lookup.matched;
+                    const hydrated_end: usize = @as(usize, mk_req.staged.pos_offset) + @as(usize, mk_req.staged.n_tokens);
+                    const prompt_covered: usize = if (mk_hot_matched >= hydrated_end)
+                        mk_hot_matched - @as(usize, mk_req.staged.n_tokens)
+                    else
+                        @min(mk_hot_matched, @as(usize, mk_req.staged.pos_offset));
+                    hot_matched = @intCast(@min(prompt_covered, slot.full_prompt.len));
+                    prefill_tokens = slot.full_prompt[hot_matched..];
+                    hot_checked_out = lookup.checked_out or lookup.slot_owned;
+                    slot.restored_entry = lookup.entry_id;
+                }
+            } else if (lookup.matched > 0 and lookup.matched <= slot.full_prompt.len) {
                 hot_matched = @intCast(lookup.matched);
                 prefill_tokens = slot.full_prompt[hot_matched..];
                 hot_checked_out = lookup.checked_out or lookup.slot_owned;
@@ -624,14 +655,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     }
                 }
             };
-            const will_split = slot.cache.willSplitSharedPrefix(hot_matched);
+            const effective_seq: usize = slot.full_prompt.len + if (slot.mongrel_kv) |mk_req| @as(usize, mk_req.staged.n_tokens) else 0;
+            const effective_warm: usize = if (slot.mongrel_kv != null) mk_hot_matched else hot_matched;
+            const will_split = slot.cache.willSplitSharedPrefix(effective_warm);
             var probe = Probe{
                 .cfg = cfg,
-                .seq = slot.full_prompt.len,
+                .seq = effective_seq,
                 .max_tokens = slot.max_tokens,
                 .kv_cfg = slot.cache.config,
-                .warm_matched = hot_matched,
-                .warm_capacity = if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
+                .warm_matched = effective_warm,
+                .warm_capacity = if (will_split) @max(slot.cache.residentCapacityTokens(), effective_seq) else slot.cache.residentCapacityTokens(),
                 .warm_will_donate = hot_checked_out or will_split,
                 .enable_mtp = slot.enable_mtp,
                 .fits = fits_fn,
@@ -737,14 +770,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const req_prefill_chunk: u32 = if (slot.model.config) |cfg| blk: {
         const pin = cfg.pinned_prefill_chunk;
         const pick = scheduler_mod.prefill_request_chunk orelse break :blk pin;
-        const will_split = slot.cache.willSplitSharedPrefix(hot_matched);
+        const effective_seq: usize = slot.full_prompt.len + if (slot.mongrel_kv) |mk_req| @as(usize, mk_req.staged.n_tokens) else 0;
+        const effective_warm: usize = if (slot.mongrel_kv != null) mk_hot_matched else hot_matched;
+        const will_split = slot.cache.willSplitSharedPrefix(effective_warm);
         const reasked = pick(
             cfg,
-            slot.full_prompt.len,
+            effective_seq,
             slot.max_tokens,
             slot.cache.config,
-            hot_matched,
-            if (moved_capacity > 0) moved_capacity else if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
+            effective_warm,
+            if (moved_capacity > 0) moved_capacity else if (will_split) @max(slot.cache.residentCapacityTokens(), effective_seq) else slot.cache.residentCapacityTokens(),
             moved_capacity > 0 or hot_checked_out or will_split,
             slot.enable_mtp,
         );
@@ -804,16 +839,20 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     };
 
-    // Two-phase atomic MongrelKV page hydration on the inference thread (isolated from shared HotPrefixCache).
+    // Two-phase atomic MongrelKV page hydration on the inference thread (with salted HotPrefixCache
+    // reuse and pure-GQA partial-overlap slice-injection when `mk_hot_matched > 0`).
     if (slot.mongrel_kv) |mk_req| {
-        prefill_tokens = try mongrelkv_hydrate.hydrateSlot(
+        // Donate any checked-out snapshot BEFORE hydration mutates `slot.cache`.
+        if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
+        prefill_tokens = try mongrelkv_hydrate.hydrateSlotWithPrefix(
             xfm_ptr,
             slot,
             &mk_req.staged,
             &mk_req.pinned_sha256,
             mk_req.pinned_crc32,
+            mk_hot_matched,
         );
-        hot_matched = mk_req.staged.pos_offset;
+        hot_matched = @intCast(slot.full_prompt.len - prefill_tokens.len);
     }
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
     // What this request's numerics read, and where live memory or another request moved its width off the pin.

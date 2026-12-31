@@ -14,6 +14,7 @@ pub const LaunchConfig = struct {
     expected_system_prompt_sha256: ?[]const u8 = null,
     expected_base_fingerprint: ?[]const u8 = null,
     allow_inline_pages: bool = false,
+    immutable_page_cache: bool = false,
     max_inline_bytes: usize = security.MAX_PAGE_BYTES,
 
     pub fn deinit(self: *LaunchConfig) void {
@@ -21,6 +22,139 @@ pub const LaunchConfig = struct {
         self.arena.deinit();
     }
 };
+
+/// Build a deterministic salted prefix-cache token sequence for a pure-GQA MongrelKV request:
+/// `full_prompt[0..pos_offset] ++ [sentinel; n_tokens] ++ full_prompt[pos_offset..]`.
+/// Paired with the slot's non-zero salted `KVQuantConfig.variant`, this gives independent queries
+/// sharing a pure-GQA page warm prefix reuse and partial-overlap slice-injection with strict
+/// tenant/page isolation from standard requests.
+pub fn buildSaltedPrefixKey(
+    allocator: std.mem.Allocator,
+    full_prompt: []const u32,
+    pos_offset: u32,
+    n_tokens: u32,
+    page_sha256: []const u8,
+) ![]u32 {
+    const off: usize = pos_offset;
+    const nt: usize = n_tokens;
+    if (off > full_prompt.len) return error.InvalidPosOffset;
+    const total = try std.math.add(usize, full_prompt.len, nt);
+    const out = try allocator.alloc(u32, total);
+    const h = std.hash.Wyhash.hash(0x4d4b_5653_414c_5401, page_sha256);
+    const sentinel: u32 = 0xF000_0000 | @as(u32, @truncate(h & 0x0FFF_FFFF));
+    @memcpy(out[0..off], full_prompt[0..off]);
+    @memset(out[off .. off + nt], sentinel);
+    @memcpy(out[off + nt ..], full_prompt[off..]);
+    return out;
+}
+
+const BaseFpEntry = struct {
+    occupied: bool = false,
+    dir_len: usize = 0,
+    dir_buf: [512]u8 = undefined,
+    state: enum { absent, valid, invalid } = .absent,
+    fp: security.ModelBaseFingerprint = .{},
+    last_used: u64 = 0,
+};
+
+var g_base_fp_mu: std.atomic.Mutex = .unlocked;
+var g_base_fp_entries: [32]BaseFpEntry = @splat(.{});
+var g_base_fp_clock: u64 = 0;
+var g_base_fp_disk_reads: std.atomic.Value(u64) = .init(0);
+
+fn lockBaseFp() void {
+    while (!g_base_fp_mu.tryLock()) std.atomic.spinLoopHint();
+}
+
+/// Read `mindfall_base_fingerprint.json` once per model directory and cache the parsed result
+/// across requests so hot MongrelKV calls avoid per-request filesystem + JSON reads.
+pub fn getCachedBaseFingerprint(allocator: std.mem.Allocator, model_dir: []const u8) !?security.ModelBaseFingerprint {
+    if (model_dir.len == 0) return null;
+    if (model_dir.len > 512) {
+        _ = g_base_fp_disk_reads.fetchAdd(1, .monotonic);
+        return security.readBaseFingerprintFromDir(allocator, model_dir);
+    }
+    lockBaseFp();
+    for (&g_base_fp_entries) |*e| {
+        if (e.occupied and e.dir_len == model_dir.len and std.mem.eql(u8, e.dir_buf[0..e.dir_len], model_dir)) {
+            g_base_fp_clock += 1;
+            e.last_used = g_base_fp_clock;
+            const st = e.state;
+            const fp = e.fp;
+            g_base_fp_mu.unlock();
+            return switch (st) {
+                .absent => null,
+                .valid => fp,
+                .invalid => error.InvalidBaseFingerprint,
+            };
+        }
+    }
+    g_base_fp_mu.unlock();
+
+    _ = g_base_fp_disk_reads.fetchAdd(1, .monotonic);
+    const probed = security.readBaseFingerprintFromDir(allocator, model_dir);
+
+    lockBaseFp();
+    defer g_base_fp_mu.unlock();
+    var target: *BaseFpEntry = &g_base_fp_entries[0];
+    var oldest: u64 = std.math.maxInt(u64);
+    for (&g_base_fp_entries) |*e| {
+        if (e.occupied and e.dir_len == model_dir.len and std.mem.eql(u8, e.dir_buf[0..e.dir_len], model_dir)) {
+            target = e;
+            break;
+        }
+        if (!e.occupied) {
+            target = e;
+            break;
+        }
+        if (e.last_used < oldest) {
+            oldest = e.last_used;
+            target = e;
+        }
+    }
+    g_base_fp_clock += 1;
+    target.occupied = true;
+    target.dir_len = model_dir.len;
+    @memcpy(target.dir_buf[0..model_dir.len], model_dir);
+    target.last_used = g_base_fp_clock;
+    if (probed) |opt_fp| {
+        if (opt_fp) |fp| {
+            target.state = .valid;
+            target.fp = fp;
+        } else {
+            target.state = .absent;
+            target.fp = .{};
+        }
+        return opt_fp;
+    } else |err| {
+        target.state = .invalid;
+        target.fp = .{};
+        return err;
+    }
+}
+
+pub fn invalidateBaseFingerprintCache(model_dir: []const u8) void {
+    if (model_dir.len == 0 or model_dir.len > 512) return;
+    lockBaseFp();
+    defer g_base_fp_mu.unlock();
+    for (&g_base_fp_entries) |*e| {
+        if (e.occupied and e.dir_len == model_dir.len and std.mem.eql(u8, e.dir_buf[0..e.dir_len], model_dir)) {
+            e.occupied = false;
+            e.dir_len = 0;
+        }
+    }
+}
+
+pub fn clearBaseFingerprintCache() void {
+    lockBaseFp();
+    defer g_base_fp_mu.unlock();
+    for (&g_base_fp_entries) |*e| e.* = .{};
+    g_base_fp_clock = 0;
+}
+
+pub fn baseFingerprintDiskReadCount() u64 {
+    return g_base_fp_disk_reads.load(.monotonic);
+}
 
 pub const Rejection = struct {
     status: []const u8 = "400 Bad Request",
@@ -427,7 +561,7 @@ pub fn prepareForRequestWithEndpoint(
     var local_vo_buf: ?[64]u8 = null;
     if (model_dir) |mdir| {
         if (mdir.len > 0) {
-            const local_fp = security.readBaseFingerprintFromDir(allocator, mdir) catch
+            const local_fp = getCachedBaseFingerprint(allocator, mdir) catch
                 return .{ .msg = "Invalid mindfall_base_fingerprint.json in model directory" };
             if (local_fp) |fp| {
                 if (fp.vo_basis_sha256) |vo| {
@@ -558,6 +692,7 @@ pub fn securityErrorMessage(err: security.SecurityError) []const u8 {
         error.BaseFingerprintMismatch => "MongrelKV manifest vo_basis_sha256 does not match expected base fingerprint",
         error.OscarFoldedMismatch => "MongrelKV manifest is_oscar_rv_folded does not match model policy",
         error.HybridFingerprintMismatch => "MongrelKV model/tokenizer/adapter/prefix fingerprint mismatch",
+        error.ExpiredOrNotYetValid => "MongrelKV manifest is expired or not yet valid for the current timestamp",
         error.InvalidHexDigest => "MongrelKV digest must be a valid 64-character hex SHA-256 string",
         error.InvalidBase64 => "MongrelKV inline payload is not valid base64",
         error.OutOfMemory => "Out of memory verifying MongrelKV page",

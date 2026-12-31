@@ -14,6 +14,7 @@ const MtpCacheRef = @import("spec/mtp_head_ref.zig").MtpCacheRef;
 const testing = std.testing;
 
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
+const mongrelkv = @import("../../sdk/mongrelkv/root.zig");
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
 
@@ -253,7 +254,9 @@ pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
 /// Whether a finished slot is eligible to commit to the hot prefix cache.
 /// Shared by `commitSlotIfApplicable` and `batching/tick.zig`'s same-tick commit selection so both agree.
 pub fn commitSlotEligible(slot: *const Slot) bool {
-    if (slot.mongrel_kv != null) return false;
+    if (slot.mongrel_kv) |mk_req| {
+        if (slot.skip_prefix_cache or !mk_req.staged.isCompletePureAttentionMkkv() or slot.cache.config.variant == 0) return false;
+    }
     if (slot.prefix_cache == null or slot.error_code != null) return false;
     if (slot.legacy_gen) |*g| {
         if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only)) return false;
@@ -329,16 +332,29 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     const n_gen = gen_ptr.generated_ids.items.len;
     if (commitDeclinesPadOnly(n_gen, slot.was_pad_only)) return;
 
-    // Construct the full token sequence: the original prompt + everything
-    // generated this turn that the cache holds — Generator forwarded each
-    // emitted token into slot.cache as it was sampled, except an
-    // `unforwarded_tail` the key must not claim.
+    // Construct the full token sequence: the original prompt (or salted MongrelKV key)
+    // + everything generated this turn that the cache holds — Generator forwarded each
+    // emitted token into slot.cache as it was sampled, except an `unforwarded_tail`.
+    const mk_prompt_key: []u32 = if (slot.mongrel_kv) |mk_req|
+        mongrelkv.buildSaltedPrefixKey(
+            sch.allocator,
+            slot.full_prompt,
+            mk_req.staged.pos_offset,
+            mk_req.staged.n_tokens,
+            &mk_req.pinned_sha256,
+        ) catch return
+    else
+        &.{};
+    defer if (mk_prompt_key.len > 0) sch.allocator.free(mk_prompt_key);
+    const prompt_key = if (mk_prompt_key.len > 0) mk_prompt_key else slot.full_prompt;
+
     const forwarded = gen_ptr.generated_ids.items[0 .. gen_ptr.generated_ids.items.len - gen_ptr.unforwarded_tail];
-    const gen_len = slot.full_prompt.len + forwarded.len;
+    const gen_len = prompt_key.len + forwarded.len;
     const stop_tail = gen_ptr.forwarded_stop[0..if (slot.moe_seq_offset == gen_len + gen_ptr.forwarded_stop_len) gen_ptr.forwarded_stop_len else 0];
-    const total_tokens = heldTokens(sch.allocator, slot.full_prompt, forwarded, stop_tail, 0) catch return;
+    const total_tokens = heldTokens(sch.allocator, prompt_key, forwarded, stop_tail, 0) catch return;
     defer sch.allocator.free(total_tokens);
     const total_len = total_tokens.len;
+    if (slot.mongrel_kv != null and slot.cache.step != total_len) return;
 
     // Phase 1: drain any SSM checkpoints captured by the Generator's prefill
     // loop and hand them to the cache alongside the KV snapshot. For plain-
@@ -438,7 +454,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             .tail_hidden = if (mtp_tail.ctx != null) mtp_tail else null,
         };
     };
-    const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, gen_ptr.takeRingTail()) catch |err| {
+    const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, ssm_cps_opt, dflash_commit, mtp_commit, prompt_key.len, gen_ptr.takeRingTail()) catch |err| {
         // Ownership of the checkpoints transferred to the cache regardless of
         // the outcome — its error paths free them (#330 adjacent: freeing
         // here too was a double free, with a different allocator).
@@ -448,7 +464,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     hc.tagSession(total_tokens, slot.session);
     publishHotCacheResidency(sch);
     switch (finish_st) {
-        .ok => |kept| if (sch.valkey_tier) |vt| {
+        .ok => |kept| if (slot.mongrel_kv == null) if (sch.valkey_tier) |vt| {
             vt.onSlotCommitted(sch, slot, total_tokens[0..@min(kept, total_tokens.len)]);
         },
         else => {},
@@ -482,6 +498,7 @@ fn cancelledPrefillCommitLen(step: usize, prompt_len: usize) ?usize {
 /// keep their checkpoints in the live Generator and commit through the
 /// normal arm above.
 fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache) void {
+    if (slot.mongrel_kv != null) return;
     const salvage = &slot.cancelled_prefill;
     // Hybrid restore requires SSM checkpoints; a checkpoint-less hybrid
     // entry restores as a cold miss ("hybrid miss") while occupying an LRU

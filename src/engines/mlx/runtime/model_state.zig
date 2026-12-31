@@ -4,6 +4,8 @@ const std = @import("std");
 const registry = @import("../../../host/registry/registry.zig");
 const distributed = @import("../cluster/distributed.zig");
 const pack_identity = @import("../cache/pack_identity.zig");
+const mongrelkv = @import("../../../sdk/mongrelkv/root.zig");
+const mongrelkv_hydrate = @import("../mongrelkv_hydrate.zig");
 const LoadedModel = registry.LoadedModel;
 
 /// Frees the entry's MLX objects (MTP head, drafters, vision tower, transformer, weights, prefix cache), in
@@ -51,6 +53,8 @@ pub fn freeMlx(self: *LoadedModel) void {
         self.vision_encoder = null;
     }
     if (self.transformer) |x| {
+        mongrelkv_hydrate.invalidateModelCache(x);
+        mongrelkv.invalidateBaseFingerprintCache(self.path);
         x.deinit();
         self.allocator.destroy(x);
         self.transformer = null;

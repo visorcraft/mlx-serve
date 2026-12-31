@@ -13,6 +13,7 @@ pub const Policy = security.Policy;
 pub const VerifiedPage = security.VerifiedPage;
 pub const SecurityError = security.SecurityError;
 pub const BaseFingerprint = security.BaseFingerprint;
+pub const ModelBaseFingerprint = security.ModelBaseFingerprint;
 pub const ManifestInfo = security.ManifestInfo;
 
 pub const PageFormat = page.PageFormat;
@@ -23,6 +24,7 @@ pub const ModelGeometry = page.ModelGeometry;
 pub const Capabilities = page.Capabilities;
 pub const describeCapabilities = page.describeCapabilities;
 pub const HydrateError = page.HydrateError;
+pub const SlicePlan = page.SlicePlan;
 pub const StagedKvLayer = page.StagedKvLayer;
 pub const StagedQsaIndexer = page.StagedQsaIndexer;
 pub const StagedRecurrentLayer = page.StagedRecurrentLayer;
@@ -35,12 +37,19 @@ pub const HybridKvType = page.HybridKvType;
 pub const HybridEnvelopeMeta = page.HybridEnvelopeMeta;
 pub const MhspExtractInput = page.MhspExtractInput;
 pub const ChspExtractInput = page.ChspExtractInput;
+pub const bf16IsFinite = page.bf16IsFinite;
+pub const bf16ToF32 = page.bf16ToF32;
+pub const f32ToBf16RneFinite = page.f32ToBf16RneFinite;
+pub const f32SliceToBf16Checked = page.f32SliceToBf16Checked;
 pub const encodeMkkvFromBhtd = page.encodeMkkvFromBhtd;
 pub const encodeMhspFromHost = page.encodeMhspFromHost;
 pub const encodeChspFromHost = page.encodeChspFromHost;
 pub const LaunchConfig = request.LaunchConfig;
 pub const Rejection = request.Rejection;
 pub const PreparedRequest = request.PreparedRequest;
+pub const buildSaltedPrefixKey = request.buildSaltedPrefixKey;
+pub const invalidateBaseFingerprintCache = request.invalidateBaseFingerprintCache;
+pub const clearBaseFingerprintCache = request.clearBaseFingerprintCache;
 
 /// Portable CPU reference KV cache mirroring `KVCache` semantics for hermetic
 /// verification of sparse global-only SWA compaction, RoPE rebasing, and
@@ -106,6 +115,36 @@ pub const CpuKvLayer = struct {
         self.v_bhtd = next_v;
         self.offset = @intCast(new_t);
     }
+    pub fn truncate(self: *CpuKvLayer, allocator: std.mem.Allocator, new_offset: u32) void {
+        if (!self.initialized or new_offset >= self.offset) return;
+        if (new_offset == 0) {
+            self.k_bhtd.clearRetainingCapacity();
+            self.v_bhtd.clearRetainingCapacity();
+            self.offset = 0;
+            self.n_kv_heads = 0;
+            self.head_dim = 0;
+            self.initialized = false;
+            return;
+        }
+        const old_t: usize = self.offset;
+        const new_t: usize = new_offset;
+        const hd: usize = self.head_dim;
+        const nh: usize = self.n_kv_heads;
+        // Compact in-place (dst_off <= old_off for every head h).
+        for (0..nh) |h| {
+            const old_off = h * old_t * hd;
+            const dst_off = h * new_t * hd;
+            const keep_span = new_t * hd;
+            if (dst_off != old_off) {
+                std.mem.copyForwards(f32, self.k_bhtd.items[dst_off .. dst_off + keep_span], self.k_bhtd.items[old_off .. old_off + keep_span]);
+                std.mem.copyForwards(f32, self.v_bhtd.items[dst_off .. dst_off + keep_span], self.v_bhtd.items[old_off .. old_off + keep_span]);
+            }
+        }
+        self.k_bhtd.items.len = nh * new_t * hd;
+        self.v_bhtd.items.len = nh * new_t * hd;
+        self.offset = new_offset;
+        _ = allocator;
+    }
 };
 
 pub const CpuRecurrentLayer = struct {
@@ -127,11 +166,52 @@ pub const CpuRecurrentLayer = struct {
     }
 };
 
+fn extractStagedLayerSliceF32(
+    allocator: std.mem.Allocator,
+    l: *const StagedKvLayer,
+    slice_start: u32,
+    slice_len: u32,
+) !struct { k: []f32, v: []f32 } {
+    if (slice_start > l.n_tokens or slice_len > l.n_tokens - slice_start) return error.GeometryMismatch;
+    const nh: usize = l.n_kv_heads;
+    const tot_t: usize = l.n_tokens;
+    const hd: usize = l.head_dim;
+    const sl_t: usize = slice_len;
+    const out_elems = nh * sl_t * hd;
+    const k_out = try allocator.alloc(f32, out_elems);
+    errdefer allocator.free(k_out);
+    const v_out = try allocator.alloc(f32, out_elems);
+    errdefer allocator.free(v_out);
+
+    const has_f32 = l.k_bhtd.len > 0 and l.v_bhtd.len > 0;
+    const has_bf16 = l.k_bhtd_bf16.len > 0 and l.v_bhtd_bf16.len > 0;
+    if (!has_f32 and !has_bf16) return error.GeometryMismatch;
+
+    for (0..nh) |h| {
+        const src_base = (h * tot_t + @as(usize, slice_start)) * hd;
+        const dst_base = h * sl_t * hd;
+        const span = sl_t * hd;
+        if (has_f32) {
+            @memcpy(k_out[dst_base .. dst_base + span], l.k_bhtd[src_base .. src_base + span]);
+            @memcpy(v_out[dst_base .. dst_base + span], l.v_bhtd[src_base .. src_base + span]);
+        } else {
+            for (0..span) |idx| {
+                k_out[dst_base + idx] = page.bf16ToF32(l.k_bhtd_bf16[src_base + idx]);
+                v_out[dst_base + idx] = page.bf16ToF32(l.v_bhtd_bf16[src_base + idx]);
+            }
+        }
+    }
+    return .{ .k = k_out, .v = v_out };
+}
+
 pub const CpuReferenceCache = struct {
     allocator: std.mem.Allocator,
     layers: []CpuKvLayer,
     recurrent: []CpuRecurrentLayer,
     step: u32 = 0,
+    /// Optional fault-injection index for transactional rollback verification: when set,
+    /// `hydrateAtomic` / `hydrateSliceAtomic` fails on the specified KV layer index mid-commit.
+    fail_kv_layer_index: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator, n_layers: u32) !CpuReferenceCache {
         const layers = try allocator.alloc(CpuKvLayer, n_layers);
@@ -150,35 +230,92 @@ pub const CpuReferenceCache = struct {
         self.allocator.free(self.recurrent);
     }
 
-    /// Two-phase atomic hydration into `CpuReferenceCache` with worker-side TOCTOU re-verification.
+    /// Two-phase atomic hydration into `CpuReferenceCache` with worker-side TOCTOU re-verification
+    /// and transactional rollback on any mid-loop layer update failure.
     pub fn hydrateAtomic(
         self: *CpuReferenceCache,
         staged: *const StagedHydration,
         pinned_sha256: []const u8,
         pinned_crc32: u32,
     ) !void {
+        if (staged.pos_offset != self.step) return error.GeometryMismatch;
+        _ = try self.hydrateSliceAtomic(staged, pinned_sha256, pinned_crc32);
+    }
+
+    /// Two-phase atomic hydration supporting full injection, pure-GQA partial-overlap slice-injection
+    /// (`pos_offset < self.step < pos_offset + n_tokens`, preserving exact RoPE `delta_pos`), and
+    /// full-coverage no-op (`self.step >= pos_offset + n_tokens`). Rolls back every mutated KV layer
+    /// and `self.step` if any mid-loop layer update fails. Returns the number of tokens appended.
+    pub fn hydrateSliceAtomic(
+        self: *CpuReferenceCache,
+        staged: *const StagedHydration,
+        pinned_sha256: []const u8,
+        pinned_crc32: u32,
+    ) !u32 {
         // Phase 1: Re-verify integrity & bounds BEFORE mutating any layer.
         try staged.verifyStagedIntegrity(pinned_sha256, pinned_crc32);
-        if (staged.pos_offset != self.step) return error.GeometryMismatch;
+        const plan = try staged.slicePlan(self.step);
+        switch (plan.kind) {
+            .already_covered => return 0,
+            .full => {
+                if (plan.prefix_prefill_start != plan.prefix_prefill_end) return error.GeometryMismatch;
+                return try self.commitRangeAtomic(staged, 0, staged.n_tokens, true);
+            },
+            .partial_slice => {
+                return try self.commitRangeAtomic(staged, plan.kv_slice_start, plan.kv_slice_len, false);
+            },
+        }
+    }
+
+    fn commitRangeAtomic(
+        self: *CpuReferenceCache,
+        staged: *const StagedHydration,
+        slice_start: u32,
+        slice_len: u32,
+        include_recurrent: bool,
+    ) !u32 {
+        const expected_offset: u32 = self.step;
         for (staged.kv_layers) |l| {
             if (l.layer_id >= self.layers.len) return error.GeometryMismatch;
-            if (self.layers[l.layer_id].offset != staged.pos_offset) return error.GeometryMismatch;
+            if (self.layers[l.layer_id].offset != expected_offset) return error.GeometryMismatch;
         }
-        for (staged.recurrent_layers) |r| {
-            if (r.layer_id >= self.recurrent.len) return error.GeometryMismatch;
-            if (self.recurrent[r.layer_id].initialized) return error.GeometryMismatch;
+        if (include_recurrent) {
+            for (staged.recurrent_layers) |r| {
+                if (r.layer_id >= self.recurrent.len) return error.GeometryMismatch;
+                if (self.recurrent[r.layer_id].initialized) return error.GeometryMismatch;
+            }
+            for (staged.qsa_indexers) |q| {
+                if (q.layer_id >= self.recurrent.len) return error.GeometryMismatch;
+            }
+            if (staged.ple_conv_f32.len > 0 and staged.ple_layer_id >= self.recurrent.len) {
+                return error.GeometryMismatch;
+            }
         }
-        for (staged.qsa_indexers) |q| {
-            if (q.layer_id >= self.recurrent.len) return error.GeometryMismatch;
+
+        // Pre-widen all KV slices before mutating live cache.
+        const kv_k_slices = try self.allocator.alloc([]f32, staged.kv_layers.len);
+        defer self.allocator.free(kv_k_slices);
+        const kv_v_slices = try self.allocator.alloc([]f32, staged.kv_layers.len);
+        defer self.allocator.free(kv_v_slices);
+        var kv_built: usize = 0;
+        defer {
+            for (0..kv_built) |i| {
+                self.allocator.free(kv_k_slices[i]);
+                self.allocator.free(kv_v_slices[i]);
+            }
         }
-        if (staged.ple_conv_f32.len > 0 and staged.ple_layer_id >= self.recurrent.len) {
-            return error.GeometryMismatch;
+        for (staged.kv_layers, 0..) |*l, i| {
+            const pair = try extractStagedLayerSliceF32(self.allocator, l, slice_start, slice_len);
+            kv_k_slices[i] = pair.k;
+            kv_v_slices[i] = pair.v;
+            kv_built = i + 1;
         }
 
         // Pre-allocate all recurrent copies before mutating live cache (atomic rollback on OOM).
-        var rec_convs = try self.allocator.alloc([]f32, staged.recurrent_layers.len);
+        const rec_count: usize = if (include_recurrent) staged.recurrent_layers.len else 0;
+        const rec_convs = try self.allocator.alloc([]f32, rec_count);
         defer self.allocator.free(rec_convs);
-        var rec_states = try self.allocator.alloc([]f32, staged.recurrent_layers.len);
+        const rec_states = try self.allocator.alloc([]f32, rec_count);
         defer self.allocator.free(rec_states);
         var rec_built: usize = 0;
         errdefer {
@@ -187,16 +324,18 @@ pub const CpuReferenceCache = struct {
                 if (rec_states[i].len > 0) self.allocator.free(rec_states[i]);
             }
         }
-        for (staged.recurrent_layers, 0..) |r, i| {
+        for (0..rec_count) |i| {
+            const r = staged.recurrent_layers[i];
             rec_convs[i] = if (r.conv_f32.len > 0) try self.allocator.dupe(f32, r.conv_f32) else &.{};
             errdefer if (rec_convs[i].len > 0) self.allocator.free(rec_convs[i]);
             rec_states[i] = if (r.state_f32.len > 0) try self.allocator.dupe(f32, r.state_f32) else &.{};
             rec_built = i + 1;
         }
 
-        var idx_rings = try self.allocator.alloc([]f32, staged.qsa_indexers.len);
+        const idx_count: usize = if (include_recurrent) staged.qsa_indexers.len else 0;
+        const idx_rings = try self.allocator.alloc([]f32, idx_count);
         defer self.allocator.free(idx_rings);
-        var idx_pools = try self.allocator.alloc([]f32, staged.qsa_indexers.len);
+        const idx_pools = try self.allocator.alloc([]f32, idx_count);
         defer self.allocator.free(idx_pools);
         var idx_built: usize = 0;
         errdefer {
@@ -205,37 +344,60 @@ pub const CpuReferenceCache = struct {
                 if (idx_pools[i].len > 0) self.allocator.free(idx_pools[i]);
             }
         }
-        for (staged.qsa_indexers, 0..) |q, i| {
+        for (0..idx_count) |i| {
+            const q = staged.qsa_indexers[i];
             idx_rings[i] = if (q.ring_f32.len > 0) try self.allocator.dupe(f32, q.ring_f32) else &.{};
             errdefer if (idx_rings[i].len > 0) self.allocator.free(idx_rings[i]);
             idx_pools[i] = if (q.pooled_f32.len > 0) try self.allocator.dupe(f32, q.pooled_f32) else &.{};
             idx_built = i + 1;
         }
 
-        const ple_copy: []f32 = if (staged.ple_conv_f32.len > 0) try self.allocator.dupe(f32, staged.ple_conv_f32) else &.{};
+        const ple_copy: []f32 = if (include_recurrent and staged.ple_conv_f32.len > 0)
+            try self.allocator.dupe(f32, staged.ple_conv_f32)
+        else
+            &.{};
         errdefer if (ple_copy.len > 0) self.allocator.free(ple_copy);
 
-        // Phase 2: Commit staged buffers into live cache. Omitted SWA layers stay strictly untouched.
-        for (staged.kv_layers) |l| {
-            try self.layers[l.layer_id].appendBhtd(self.allocator, l.n_kv_heads, l.n_tokens, l.head_dim, l.k_bhtd, l.v_bhtd);
+        // Phase 2: Transactional commit into live cache. Omitted SWA layers stay strictly untouched.
+        // If any layer append fails mid-loop, roll back all earlier layers to `expected_offset`.
+        const prev_step = self.step;
+        var written_kv: usize = 0;
+        var committed = false;
+        errdefer if (!committed) {
+            for (0..written_kv) |wi| {
+                self.layers[staged.kv_layers[wi].layer_id].truncate(self.allocator, expected_offset);
+            }
+            self.step = prev_step;
+        };
+
+        for (staged.kv_layers, 0..) |l, i| {
+            if (self.fail_kv_layer_index) |fi| {
+                if (fi == i) return error.OutOfMemory;
+            }
+            try self.layers[l.layer_id].appendBhtd(self.allocator, l.n_kv_heads, slice_len, l.head_dim, kv_k_slices[i], kv_v_slices[i]);
             self.layers[l.layer_id].is_global = l.is_global;
+            written_kv = i + 1;
         }
-        for (staged.recurrent_layers, 0..) |r, i| {
-            self.recurrent[r.layer_id].conv_f32 = rec_convs[i];
-            self.recurrent[r.layer_id].state_f32 = rec_states[i];
-            self.recurrent[r.layer_id].initialized = true;
+        if (include_recurrent) {
+            for (staged.recurrent_layers, 0..) |r, i| {
+                self.recurrent[r.layer_id].conv_f32 = rec_convs[i];
+                self.recurrent[r.layer_id].state_f32 = rec_states[i];
+                self.recurrent[r.layer_id].initialized = true;
+            }
+            for (staged.qsa_indexers, 0..) |q, i| {
+                self.recurrent[q.layer_id].qsa_ring_f32 = idx_rings[i];
+                self.recurrent[q.layer_id].qsa_pooled_f32 = idx_pools[i];
+                self.recurrent[q.layer_id].qsa_hist_rows = staged.n_tokens;
+                self.recurrent[q.layer_id].initialized = true;
+            }
+            if (ple_copy.len > 0) {
+                self.recurrent[staged.ple_layer_id].ple_conv_f32 = ple_copy;
+                self.recurrent[staged.ple_layer_id].initialized = true;
+            }
         }
-        for (staged.qsa_indexers, 0..) |q, i| {
-            self.recurrent[q.layer_id].qsa_ring_f32 = idx_rings[i];
-            self.recurrent[q.layer_id].qsa_pooled_f32 = idx_pools[i];
-            self.recurrent[q.layer_id].qsa_hist_rows = staged.n_tokens;
-            self.recurrent[q.layer_id].initialized = true;
-        }
-        if (ple_copy.len > 0) {
-            self.recurrent[staged.ple_layer_id].ple_conv_f32 = ple_copy;
-            self.recurrent[staged.ple_layer_id].initialized = true;
-        }
-        self.step = staged.pos_offset + staged.n_tokens;
+        self.step = expected_offset + slice_len;
+        committed = true;
+        return slice_len;
     }
 
     /// Extract all populated global layers of `CpuReferenceCache` into canonical `.mkkv` v1/v2 bytes.

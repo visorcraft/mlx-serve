@@ -42,6 +42,7 @@ const VisionEncoder = vision_mod.VisionEncoder;
 const Weights = model_mod.Weights;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const testing = std.testing;
+const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 
 const engines_served = @import("../../host/engines/served.zig");
 const engines_load = @import("runtime/engine_load.zig");
@@ -834,6 +835,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             _ = try checkWarmupLatch(warmup_had_error);
             log.warn("Warmup failed ({s}); continuing without it — first request may be slow.\n", .{@errorName(err)});
         }
+        mongrelkv_hydrate.warmupOps(xfm_ptr);
         if (mtp_enabled) if (xfm_ptr.qwen4Trunk()) |t| if (t.qwen4_mtp != null) {
             const cap = generate_mod.Generator.resolveMtpDepthCapForProfile(params.mtp_depth, mtp_cost_profile);
             const spec_had_error = mlx.errorPending();

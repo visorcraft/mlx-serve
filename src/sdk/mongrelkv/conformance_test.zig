@@ -697,7 +697,7 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA layers empty, s
         .strict_bolt_geometry = true,
     });
     defer staged_same_orig.deinit();
-    try testing.expectEqualSlices(f32, staged0.kv_layers[0].k_bhtd, staged_same_orig.kv_layers[0].k_bhtd);
+    try testing.expectEqualSlices(u16, staged0.kv_layers[0].k_bhtd_bf16, staged_same_orig.kv_layers[0].k_bhtd_bf16);
 
     var staged_neg_delta = try page_mod.stageVerifiedPage(a, &vp_orig64, &geo, .{
         .pos_offset = 0,
@@ -705,7 +705,7 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA layers empty, s
         .strict_bolt_geometry = true,
     });
     defer staged_neg_delta.deinit();
-    try testing.expect(!std.mem.eql(f32, staged0.kv_layers[0].k_bhtd, staged_neg_delta.kv_layers[0].k_bhtd));
+    try testing.expect(!std.mem.eql(u16, staged0.kv_layers[0].k_bhtd_bf16, staged_neg_delta.kv_layers[0].k_bhtd_bf16));
 }
 
 test "mongrelkv hydration: circular QSA ring linearization and exact PLE ngram tail extraction" {
@@ -1103,7 +1103,7 @@ test "mongrelkv extract+encode round-trip: MKKV v2, MHSP v2 rec8, and CHSP v2 re
                 .adapter_fingerprint = orig_c.envelope.adapter_fingerprint,
                 .prefix_token_sha256 = orig_c.envelope.prefix_token_sha256,
                 .recurrent_quant = .int8_g32,
-                .kv_type = @enumFromInt(orig_c.header.kv_type),
+                .kv_type = @fromBackingInt(@intCast(orig_c.header.kv_type)),
             },
             .header = orig_c.header,
             .kv_layers = staged.kv_layers,
@@ -1157,7 +1157,7 @@ test "mongrelkv extract+encode round-trip: MKKV v2, MHSP v2 rec8, and CHSP v2 re
                 .adapter_fingerprint = orig_c.envelope.adapter_fingerprint,
                 .prefix_token_sha256 = orig_c.envelope.prefix_token_sha256,
                 .recurrent_quant = .int8_g32,
-                .kv_type = @enumFromInt(orig_c.header.kv_type),
+                .kv_type = @fromBackingInt(@intCast(orig_c.header.kv_type)),
             },
             .header = orig_c.header,
             .position_contract = pos_contract,
@@ -1376,8 +1376,8 @@ test "mongrelkv security & geometry hardening: capabilities, full-global/all-or-
         try testing.expectEqual(@as(usize, 4), s0.kv_layers.len);
         // NoPE layers (`rope_style == .none`) keep keys bit-identical even with `pos_offset = 16`.
         for (s0.kv_layers, s16.kv_layers) |l0, l16| {
-            try testing.expectEqualSlices(f32, l0.k_bhtd, l16.k_bhtd);
-            try testing.expectEqualSlices(f32, l0.v_bhtd, l16.v_bhtd);
+            try testing.expectEqualSlices(u16, l0.k_bhtd_bf16, l16.k_bhtd_bf16);
+            try testing.expectEqualSlices(u16, l0.v_bhtd_bf16, l16.v_bhtd_bf16);
         }
         // Mismatched global `n_kv_heads = 4` vs page `n_kv_heads = 2` MUST fail closed!
         asym_layers[5].n_kv_heads = 4;
@@ -1539,4 +1539,282 @@ test "gemma4 30L/60L/E2B scope_id=8 generic_global and 24L fail-closed" {
         defer vp_bad.deinit(a);
         try testing.expect(if (page_mod.stageVerifiedPage(a, &vp_bad, &geo30, .{})) |_| false else |_| true);
     }
+}
+
+test "mongrelkv temporal validity: valid_from_ts and valid_to_ts bounds fail closed" {
+    const a = testing.allocator;
+    const raw = try buildScope8Bf16TestWire(a, 2, 2, 2, &.{ 0, 1 }, 32, 1);
+    defer a.free(raw);
+    const sha = security.computeSha256Hex(raw);
+    const crc = security.computeCrc32(raw);
+
+    const m_window =
+        "{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[0,0]," ++
+        "\"policy_generation\":0,\"transaction_generation\":0,\"valid_from_ts\":1700000000,\"valid_to_ts\":1700003600," ++
+        "\"content_hash\":\"\",\"source_byte_ranges\":[],\"tokenizer_fingerprint\":\"\",\"token_ids\":[]," ++
+        "\"byte_token_map\":[],\"embedder_fingerprint\":\"\",\"representation_kind\":\"\",\"model_fingerprint\":\"\"," ++
+        "\"adapter_fingerprint\":null,\"layer_set\":[],\"shape\":[],\"dtype\":\"\",\"quantization\":\"\"," ++
+        "\"position_contract\":\"\",\"payload_reference\":\"\",\"checksum\":\"\"}";
+
+    // Before valid_from_ts -> rejected
+    try testing.expectError(
+        error.ExpiredOrNotYetValid,
+        security.verifyPageAndManifest(a, raw, m_window, null, .{ .current_unix_ts = 1699999999 }),
+    );
+    // After valid_to_ts -> rejected
+    try testing.expectError(
+        error.ExpiredOrNotYetValid,
+        security.verifyPageAndManifest(a, raw, m_window, null, .{ .current_unix_ts = 1700003601 }),
+    );
+    // Inclusive boundary checks -> accepted
+    {
+        var vp_lo = try security.verifyPageAndManifest(a, try a.dupe(u8, raw), m_window, null, .{ .current_unix_ts = 1700000000 });
+        defer vp_lo.deinit(a);
+        try testing.expectEqual(@as(i64, 1700000000), vp_lo.valid_from_ts);
+        try testing.expectEqual(@as(i64, 1700003600), vp_lo.valid_to_ts);
+    }
+    {
+        var vp_hi = try security.verifyPageAndManifest(a, try a.dupe(u8, raw), m_window, null, .{ .current_unix_ts = 1700003600 });
+        defer vp_hi.deinit(a);
+    }
+    // Inverted window (valid_from_ts > valid_to_ts) -> rejected
+    const m_inv =
+        "{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[0,0]," ++
+        "\"policy_generation\":0,\"transaction_generation\":0,\"valid_from_ts\":2000,\"valid_to_ts\":1000," ++
+        "\"content_hash\":\"\",\"source_byte_ranges\":[],\"tokenizer_fingerprint\":\"\",\"token_ids\":[]," ++
+        "\"byte_token_map\":[],\"embedder_fingerprint\":\"\",\"representation_kind\":\"\",\"model_fingerprint\":\"\"," ++
+        "\"adapter_fingerprint\":null,\"layer_set\":[],\"shape\":[],\"dtype\":\"\",\"quantization\":\"\"," ++
+        "\"position_contract\":\"\",\"payload_reference\":\"\",\"checksum\":\"\"}";
+    try testing.expectError(
+        error.ExpiredOrNotYetValid,
+        security.verifyPageAndManifest(a, raw, m_inv, null, .{ .current_unix_ts = 1500 }),
+    );
+    // Expired against real wall clock when current_unix_ts is omitted -> rejected
+    try testing.expectError(
+        error.ExpiredOrNotYetValid,
+        security.verifyPageAndManifest(a, raw, m_window, null, .{}),
+    );
+    _ = sha;
+    _ = crc;
+}
+
+test "mongrelkv transactional rollback: mid-loop KV layer failure leaves cache unchanged from both 0 and pos_offset > 0" {
+    const a = testing.allocator;
+    var layers = [_]mongrelkv.LayerSpec{
+        .{ .kind = .full, .head_dim = 32, .n_kv_heads = 2, .rope_dim = 32, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = 32, .n_kv_heads = 2, .rope_dim = 32, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = 32, .n_kv_heads = 2, .rope_dim = 32, .rope_base = 10000.0, .rope_style = .neox },
+    };
+    const geo: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .model_type = "llama",
+        .num_hidden_layers = 3,
+        .max_context = 4096,
+        .n_kv_heads = 2,
+        .head_dim = 32,
+        .layers = &layers,
+    };
+
+    const raw = try buildScope8Bf16TestWire(a, 2, 2, 4, &.{ 0, 1, 2 }, 32, 1);
+    defer a.free(raw);
+    const sha = security.computeSha256Hex(raw);
+    const crc = security.computeCrc32(raw);
+    var vp: security.VerifiedPage = .{ .bytes = raw, .crc32 = crc, .sha256_hex = sha };
+
+    // Case 1: failure on layer 2 from empty cache (pos_offset == 0) scrubs layers 0 and 1 cleanly.
+    var staged0 = try page_mod.stageVerifiedPage(a, &vp, &geo, .{ .pos_offset = 0 });
+    defer staged0.deinit();
+    var cache0 = try mongrelkv.CpuReferenceCache.init(a, 3);
+    defer cache0.deinit();
+    cache0.fail_kv_layer_index = 2;
+    try testing.expectError(error.OutOfMemory, cache0.hydrateAtomic(&staged0, &sha, crc));
+    try testing.expectEqual(@as(u32, 0), cache0.step);
+    for (0..3) |li| {
+        try testing.expect(!cache0.layers[li].initialized);
+        try testing.expectEqual(@as(u32, 0), cache0.layers[li].offset);
+        try testing.expectEqual(@as(usize, 0), cache0.layers[li].k_bhtd.items.len);
+    }
+
+    // Case 2: failure on layer 2 from pre-populated prefix (pos_offset == 2) preserves [0..2) bit-identically!
+    var staged2 = try page_mod.stageVerifiedPage(a, &vp, &geo, .{ .pos_offset = 2 });
+    defer staged2.deinit();
+    var cache2 = try mongrelkv.CpuReferenceCache.init(a, 3);
+    defer cache2.deinit();
+    var pref_k: [2 * 2 * 32]f32 = undefined;
+    var pref_v: [2 * 2 * 32]f32 = undefined;
+    for (0..pref_k.len) |idx| {
+        pref_k[idx] = @as(f32, @floatFromInt(idx % 17)) * 0.25;
+        pref_v[idx] = @as(f32, @floatFromInt((idx + 5) % 19)) * -0.125;
+    }
+    for (0..3) |li| {
+        try cache2.layers[li].appendBhtd(a, 2, 2, 32, &pref_k, &pref_v);
+    }
+    cache2.step = 2;
+    cache2.fail_kv_layer_index = 2;
+    try testing.expectError(error.OutOfMemory, cache2.hydrateAtomic(&staged2, &sha, crc));
+    try testing.expectEqual(@as(u32, 2), cache2.step);
+    for (0..3) |li| {
+        try testing.expect(cache2.layers[li].initialized);
+        try testing.expectEqual(@as(u32, 2), cache2.layers[li].offset);
+        try testing.expectEqualSlices(f32, &pref_k, cache2.layers[li].k_bhtd.items);
+        try testing.expectEqualSlices(f32, &pref_v, cache2.layers[li].v_bhtd.items);
+    }
+}
+
+test "mongrelkv pure-GQA partial-overlap slice-injection preserves exact RoPE delta_pos and isolates salted keys" {
+    const a = testing.allocator;
+    var layers = [_]mongrelkv.LayerSpec{
+        .{ .kind = .full, .head_dim = 32, .n_kv_heads = 2, .rope_dim = 32, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = 32, .n_kv_heads = 2, .rope_dim = 32, .rope_base = 10000.0, .rope_style = .neox },
+    };
+    const pure_geo: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .model_type = "llama",
+        .num_hidden_layers = 2,
+        .max_context = 4096,
+        .n_kv_heads = 2,
+        .head_dim = 32,
+        .layers = &layers,
+    };
+
+    // Build a 6-token pure-GQA scope-8 wire page with distinct BF16 values per token/dim.
+    const nh: usize = 2;
+    const nt: usize = 6;
+    const hd: usize = 32;
+    const wire = try buildScope8Bf16TestWire(a, 2, nh, nt, &.{ 0, 1 }, hd, 1);
+    defer a.free(wire);
+    // Perturb payload bytes with varied finite BF16 values so RoPE rotation distinguishes every position.
+    const dlen: usize = nt * nh * hd * 2;
+    for (0..2) |li| {
+        const base = 20 + li * (24 + 2 * dlen) + 24;
+        for (0..(2 * nt * nh * hd)) |idx| {
+            const val: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((idx + li * 7) % 29)) - 14)) * 0.125;
+            const bits = try mongrelkv.f32ToBf16RneFinite(val);
+            std.mem.writeInt(u16, wire[base + idx * 2 ..][0..2], bits, .little);
+        }
+    }
+    const sha = security.computeSha256Hex(wire);
+    const crc = security.computeCrc32(wire);
+
+    // Stage with captured_token_origin = 4 and pos_offset = 10 -> delta_pos = +6.
+    var vp: security.VerifiedPage = .{ .bytes = wire, .crc32 = crc, .sha256_hex = sha, .captured_token_origin = 4 };
+    var staged = try page_mod.stageVerifiedPage(a, &vp, &pure_geo, .{ .pos_offset = 10, .tenant_id = "tenant-a" });
+    defer staged.deinit();
+    try testing.expect(staged.isCompletePureAttentionMkkv());
+
+    // Reference: full hydration from prefix of 10 tokens.
+    var full_cache = try mongrelkv.CpuReferenceCache.init(a, 2);
+    defer full_cache.deinit();
+    const pref_k = try a.alloc(f32, nh * 10 * hd);
+    defer a.free(pref_k);
+    const pref_v = try a.alloc(f32, nh * 10 * hd);
+    defer a.free(pref_v);
+    @memset(pref_k, 0.5);
+    @memset(pref_v, -0.25);
+    for (0..2) |li| try full_cache.layers[li].appendBhtd(a, nh, 10, hd, pref_k, pref_v);
+    full_cache.step = 10;
+    try full_cache.hydrateAtomic(&staged, &sha, crc);
+    try testing.expectEqual(@as(u32, 16), full_cache.step);
+
+    // Partial-overlap cache: already holds [0..13) (10 prefix + first 3 tokens of the rebased page).
+    var partial_cache = try mongrelkv.CpuReferenceCache.init(a, 2);
+    defer partial_cache.deinit();
+    for (0..2) |li| {
+        const sub_k = try a.alloc(f32, nh * 13 * hd);
+        defer a.free(sub_k);
+        const sub_v = try a.alloc(f32, nh * 13 * hd);
+        defer a.free(sub_v);
+        for (0..nh) |h| {
+            const src_off = h * 16 * hd;
+            const dst_off = h * 13 * hd;
+            @memcpy(sub_k[dst_off .. dst_off + 13 * hd], full_cache.layers[li].k_bhtd.items[src_off .. src_off + 13 * hd]);
+            @memcpy(sub_v[dst_off .. dst_off + 13 * hd], full_cache.layers[li].v_bhtd.items[src_off .. src_off + 13 * hd]);
+        }
+        try partial_cache.layers[li].appendBhtd(a, nh, 13, hd, sub_k, sub_v);
+    }
+    partial_cache.step = 13;
+
+    const plan = try staged.slicePlan(13);
+    try testing.expectEqual(mongrelkv.SlicePlan.Kind.partial_slice, plan.kind);
+    try testing.expectEqual(@as(u32, 3), plan.kv_slice_start);
+    try testing.expectEqual(@as(u32, 3), plan.kv_slice_len);
+    try testing.expectEqual(@as(u32, 16), plan.final_hydrated_end);
+
+    const written = try partial_cache.hydrateSliceAtomic(&staged, &sha, crc);
+    try testing.expectEqual(@as(u32, 3), written);
+    try testing.expectEqual(@as(u32, 16), partial_cache.step);
+    for (0..2) |li| {
+        try testing.expectEqualSlices(f32, full_cache.layers[li].k_bhtd.items, partial_cache.layers[li].k_bhtd.items);
+        try testing.expectEqualSlices(f32, full_cache.layers[li].v_bhtd.items, partial_cache.layers[li].v_bhtd.items);
+    }
+
+    // Already-covered (step >= 16) performs zero writes.
+    const written_noop = try partial_cache.hydrateSliceAtomic(&staged, &sha, crc);
+    try testing.expectEqual(@as(u32, 0), written_noop);
+
+    // Sparse-SWA page MUST fail closed on partial overlap.
+    const dir = (try findConformanceDir(a)) orelse return error.SkipZigTest;
+    defer a.free(dir);
+    const swa_raw = try readLocalFile(a, dir, "positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+    defer a.free(swa_raw);
+    var swa_vp: security.VerifiedPage = .{
+        .bytes = swa_raw,
+        .crc32 = security.computeCrc32(swa_raw),
+        .sha256_hex = security.computeSha256Hex(swa_raw),
+    };
+    const bolt_geo = boltE4bGeometry();
+    var swa_staged = try page_mod.stageVerifiedPage(a, &swa_vp, &bolt_geo, .{ .pos_offset = 0, .strict_bolt_geometry = true });
+    defer swa_staged.deinit();
+    try testing.expect(!swa_staged.isCompletePureAttentionMkkv());
+    try testing.expectError(error.UnsupportedPosOffset, swa_staged.slicePlan(2));
+
+    // Salted prefix key construction & isolation.
+    const prompt = [_]u32{ 10, 20, 30, 40, 50 };
+    const k1 = try mongrelkv.buildSaltedPrefixKey(a, &prompt, 2, 3, &sha);
+    defer a.free(k1);
+    try testing.expectEqual(@as(usize, 8), k1.len);
+    try testing.expectEqualSlices(u32, &.{ 10, 20 }, k1[0..2]);
+    try testing.expectEqualSlices(u32, &.{ 30, 40, 50 }, k1[5..8]);
+    try testing.expect(k1[2] == k1[3] and k1[3] == k1[4] and (k1[2] & 0xF000_0000) == 0xF000_0000);
+    var other_sha = sha;
+    other_sha[0] = if (other_sha[0] == 'a') 'b' else 'a';
+    const k2 = try mongrelkv.buildSaltedPrefixKey(a, &prompt, 2, 3, &other_sha);
+    defer a.free(k2);
+    try testing.expect(k1[2] != k2[2]);
+}
+
+test "mongrelkv base_fingerprint cache reads disk once per model dir and invalidates cleanly" {
+    const a = testing.allocator;
+    mongrelkv.clearBaseFingerprintCache();
+    defer mongrelkv.clearBaseFingerprintCache();
+
+    const tmp_dir = "/tmp/mlx_serve_mk_bfp_test";
+    _ = std.c.mkdir(tmp_dir, 0o755);
+    const fp_path = "/tmp/mlx_serve_mk_bfp_test/mindfall_base_fingerprint.json";
+    {
+        const fd = std.c.open(fp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        const body = "{\"vo_basis_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"is_oscar_rv_folded\":true}";
+        try testing.expectEqual(@as(isize, @intCast(body.len)), std.c.write(fd, body.ptr, body.len));
+    }
+    defer {
+        _ = std.c.unlink(fp_path);
+        _ = std.c.rmdir(tmp_dir);
+    }
+
+    const before = mongrelkv.request.baseFingerprintDiskReadCount();
+    const fp1 = (try mongrelkv.request.getCachedBaseFingerprint(a, tmp_dir)) orelse return error.TestUnexpectedResult;
+    try testing.expect(fp1.is_oscar_rv_folded.?);
+    try testing.expectEqual(before + 1, mongrelkv.request.baseFingerprintDiskReadCount());
+
+    // Second lookup hits cache with zero extra disk reads.
+    const fp2 = (try mongrelkv.request.getCachedBaseFingerprint(a, tmp_dir)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(u8, &fp1.vo_basis_sha256.?, &fp2.vo_basis_sha256.?);
+    try testing.expectEqual(before + 1, mongrelkv.request.baseFingerprintDiskReadCount());
+
+    // Explicit invalidation forces a fresh disk read.
+    mongrelkv.invalidateBaseFingerprintCache(tmp_dir);
+    _ = (try mongrelkv.request.getCachedBaseFingerprint(a, tmp_dir)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(before + 2, mongrelkv.request.baseFingerprintDiskReadCount());
 }
