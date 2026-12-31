@@ -1384,3 +1384,159 @@ test "mongrelkv security & geometry hardening: capabilities, full-global/all-or-
         try testing.expectError(error.GeometryMismatch, mongrelkv.page.stageVerifiedPage(a, &verified, &asym_geo, .{ .pos_offset = 0 }));
     }
 }
+
+fn buildScope8Bf16TestWire(
+    a: std.mem.Allocator,
+    ver: u16,
+    nkv: u16,
+    ntok: u32,
+    lids: []const u16,
+    hd: u16,
+    v1_is_glob: u8,
+) ![]u8 {
+    const dlen: u32 = ntok * @as(u32, nkv) * @as(u32, hd) * 2;
+    const desc_len: usize = if (ver == 1) 22 else 24;
+    const total = 20 + lids.len * (desc_len + 2 * @as(usize, dlen));
+    const buf = try a.alloc(u8, total);
+    var p: usize = 0;
+    @memcpy(buf[p .. p + 4], "MKKV");
+    p += 4;
+    std.mem.writeInt(u16, buf[p..][0..2], ver, .little);
+    p += 2;
+    buf[p] = 8;
+    p += 1;
+    buf[p] = if (ver == 1) 0 else 0xFF;
+    p += 1;
+    std.mem.writeInt(u16, buf[p..][0..2], 0, .little);
+    p += 2;
+    std.mem.writeInt(u16, buf[p..][0..2], nkv, .little);
+    p += 2;
+    std.mem.writeInt(u32, buf[p..][0..4], ntok, .little);
+    p += 4;
+    std.mem.writeInt(u16, buf[p..][0..2], @intCast(lids.len), .little);
+    p += 2;
+    std.mem.writeInt(u16, buf[p..][0..2], 0, .little);
+    p += 2;
+    for (lids) |lid| {
+        std.mem.writeInt(u16, buf[p..][0..2], lid, .little);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], hd, .little);
+        p += 2;
+        if (ver == 1) {
+            buf[p] = v1_is_glob;
+            buf[p + 1] = 0;
+            p += 2;
+        } else {
+            buf[p] = 1;
+            buf[p + 1] = 0;
+            buf[p + 2] = 0;
+            buf[p + 3] = 0;
+            p += 4;
+        }
+        std.mem.writeInt(u32, buf[p..][0..4], dlen, .little);
+        p += 4;
+        std.mem.writeInt(u32, buf[p..][0..4], dlen, .little);
+        p += 4;
+        std.mem.writeInt(u32, buf[p..][0..4], 0, .little);
+        p += 4;
+        std.mem.writeInt(u32, buf[p..][0..4], 0, .little);
+        p += 4;
+        var bi: usize = 0;
+        while (bi < 2 * @as(usize, dlen)) : (bi += 2) {
+            buf[p + bi] = 0x80;
+            buf[p + bi + 1] = 0x3F;
+        }
+        p += 2 * @as(usize, dlen);
+    }
+    return buf;
+}
+
+test "gemma4 30L/60L/E2B scope_id=8 generic_global and 24L fail-closed" {
+    const a = testing.allocator;
+
+    const geo30: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .model_type = "gemma4",
+        .num_hidden_layers = 30,
+        .max_context = 131072,
+        .n_kv_heads = 8,
+        .global_n_kv_heads = 2,
+        .head_dim = 256,
+        .global_head_dim = 512,
+        .has_sliding_window = true,
+        .sliding_window = 512,
+        .sliding_window_pattern = 6,
+        .rope_proportional = true,
+    };
+    const w30 = try buildScope8Bf16TestWire(a, 2, 2, 4, &.{ 5, 11, 17, 23, 29 }, 512, 1);
+    var vp30 = try security.verifyPageAndManifest(a, w30, null, null, .{});
+    defer vp30.deinit(a);
+    var st30 = try page_mod.stageVerifiedPage(a, &vp30, &geo30, .{ .pos_offset = 16 });
+    defer st30.deinit();
+    try testing.expectEqual(@as(usize, 5), st30.kv_layers.len);
+    try testing.expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp30, &geo30, .{ .strict_bolt_geometry = true }));
+
+    // 24L page missing layer 29 MUST fail closed on 30L!
+    const w24 = try buildScope8Bf16TestWire(a, 2, 2, 4, &.{ 5, 11, 17, 23 }, 512, 1);
+    var vp24 = try security.verifyPageAndManifest(a, w24, null, null, .{});
+    defer vp24.deinit(a);
+    try testing.expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp24, &geo30, .{}));
+
+    // Gemma 4 60L (4 global / 16 SWA KV heads)
+    const geo60: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .model_type = "gemma4",
+        .num_hidden_layers = 60,
+        .max_context = 131072,
+        .n_kv_heads = 16,
+        .global_n_kv_heads = 4,
+        .head_dim = 256,
+        .global_head_dim = 512,
+        .has_sliding_window = true,
+        .sliding_window = 512,
+        .sliding_window_pattern = 6,
+        .rope_proportional = true,
+    };
+    const w60 = try buildScope8Bf16TestWire(a, 1, 4, 2, &.{ 5, 11, 17, 23, 29, 35, 41, 47, 53, 59 }, 512, 1);
+    var vp60 = try security.verifyPageAndManifest(a, w60, null, null, .{});
+    defer vp60.deinit(a);
+    var st60 = try page_mod.stageVerifiedPage(a, &vp60, &geo60, .{});
+    defer st60.deinit();
+    try testing.expectEqual(@as(usize, 10), st60.kv_layers.len);
+
+    // Gemma 4 E2B ([4,9,14], 1 global KV head, 35 total / 20 shared = 15 concrete)
+    const geo_e2b: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .model_type = "gemma4",
+        .num_hidden_layers = 35,
+        .num_kv_shared_layers = 20,
+        .max_context = 131072,
+        .n_kv_heads = 4,
+        .global_n_kv_heads = 1,
+        .head_dim = 256,
+        .global_head_dim = 512,
+        .has_sliding_window = true,
+        .sliding_window = 512,
+        .sliding_window_pattern = 5,
+        .rope_proportional = true,
+    };
+    const w_e2b = try buildScope8Bf16TestWire(a, 2, 1, 3, &.{ 4, 9, 14 }, 512, 1);
+    var vp_e2b = try security.verifyPageAndManifest(a, w_e2b, null, null, .{});
+    defer vp_e2b.deinit(a);
+    var st_e2b = try page_mod.stageVerifiedPage(a, &vp_e2b, &geo_e2b, .{});
+    defer st_e2b.deinit();
+    try testing.expectEqual(@as(usize, 3), st_e2b.kv_layers.len);
+
+    // Negatives
+    const bad_nonasc = try buildScope8Bf16TestWire(a, 2, 2, 1, &.{ 11, 5 }, 64, 1);
+    const bad_v1loc = try buildScope8Bf16TestWire(a, 1, 2, 1, &.{ 5, 11 }, 64, 0);
+    const bad_empty = try buildScope8Bf16TestWire(a, 2, 2, 1, &.{}, 64, 1);
+    var lids65: [65]u16 = undefined;
+    for (0..65) |i| lids65[i] = @intCast(i);
+    const bad_65 = try buildScope8Bf16TestWire(a, 2, 1, 1, &lids65, 32, 1);
+    for ([_][]u8{ bad_nonasc, bad_v1loc, bad_empty, bad_65 }) |bad| {
+        var vp_bad = try security.verifyPageAndManifest(a, bad, null, null, .{});
+        defer vp_bad.deinit(a);
+        try testing.expect(if (page_mod.stageVerifiedPage(a, &vp_bad, &geo30, .{})) |_| false else |_| true);
+    }
+}
