@@ -7,6 +7,104 @@ const builtin = @import("builtin");
 const mk = @import("mongrelkv_c");
 const security = @import("security.zig");
 
+extern fn mk_mkkv_parse_with_limits(
+    data: [*]const u8,
+    len: usize,
+    strict_bolt_geometry: c_int,
+    max_blob_bytes: usize,
+    max_decoded_bytes: usize,
+    out: *mk.mk_mkkv_page_t,
+) mk.mk_status_t;
+
+extern fn mk_mhsp_inspect_decoded_bytes(
+    data: [*]const u8,
+    len: usize,
+    out_required_decoded: *u64,
+) mk.mk_status_t;
+
+extern fn mk_mhsp_decode_with_limits(
+    data: [*]const u8,
+    len: usize,
+    max_blob_bytes: usize,
+    max_decoded_bytes: usize,
+    out: *mk.mk_mhsp_page_t,
+    out_required_decoded: ?*u64,
+) mk.mk_status_t;
+
+extern fn mk_chsp_inspect_decoded_bytes(
+    data: [*]const u8,
+    len: usize,
+    out_required_decoded: *u64,
+) mk.mk_status_t;
+
+extern fn mk_chsp_decode_with_limits(
+    data: [*]const u8,
+    len: usize,
+    max_blob_bytes: usize,
+    max_decoded_bytes: usize,
+    out: *mk.mk_chsp_page_t,
+    out_required_decoded: ?*u64,
+) mk.mk_status_t;
+
+/// Key mirroring GPU hydrated cache identity without importing MLX types.
+pub const HydratedResidencyKey = struct {
+    model_ptr: usize = 0,
+    isolation_salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8 = @splat(0),
+    page_sha256: [64]u8 = @splat(0),
+    page_crc32: u32 = 0,
+    pos_offset: u32 = 0,
+    captured_token_origin: u32 = 0,
+    kv_dtype_id: u32 = 0,
+    ssm_dtype_id: u32 = 0,
+
+    pub fn eql(a: *const HydratedResidencyKey, b: *const HydratedResidencyKey) bool {
+        return a.model_ptr == b.model_ptr and
+            a.page_crc32 == b.page_crc32 and
+            a.pos_offset == b.pos_offset and
+            a.captured_token_origin == b.captured_token_origin and
+            a.kv_dtype_id == b.kv_dtype_id and
+            a.ssm_dtype_id == b.ssm_dtype_id and
+            std.mem.eql(u8, &a.page_sha256, &b.page_sha256) and
+            std.mem.eql(u8, &a.isolation_salt, &b.isolation_salt);
+    }
+};
+
+/// Active pin lease held by a metadata-only `StagedHydration` while in flight so
+/// LRU eviction in `HydratedGpuCache` cannot drop the entry between HTTP probe and use.
+pub const HydratedResidencyLease = struct {
+    ctx: ?*anyopaque = null,
+    release_fn: ?*const fn (ctx: *anyopaque, key: *const HydratedResidencyKey, generation: u64) void = null,
+    key: HydratedResidencyKey = .{},
+    generation: u64 = 0,
+
+    pub fn release(self: *HydratedResidencyLease) void {
+        if (self.release_fn) |rf| {
+            if (self.ctx) |c| {
+                rf(c, &self.key, self.generation);
+            }
+        }
+        self.release_fn = null;
+        self.ctx = null;
+        self.generation = 0;
+    }
+};
+
+/// Inspect the exact full-page expanded FP32 + tok_hist decoded byte count of an MHSP header without allocating tensors.
+pub fn inspectMhspFullDecodedBytes(raw_bytes: []const u8) ?u64 {
+    if (raw_bytes.len == 0) return null;
+    var req: u64 = 0;
+    if (mk_mhsp_inspect_decoded_bytes(raw_bytes.ptr, raw_bytes.len, &req) != mk.MK_OK) return null;
+    return req;
+}
+
+/// Inspect the exact full-page expanded FP32 decoded byte count of a CHSP header without allocating tensors.
+pub fn inspectChspFullDecodedBytes(raw_bytes: []const u8) ?u64 {
+    if (raw_bytes.len == 0) return null;
+    var req: u64 = 0;
+    if (mk_chsp_inspect_decoded_bytes(raw_bytes.ptr, raw_bytes.len, &req) != mk.MK_OK) return null;
+    return req;
+}
+
 /// Returns true iff raw IEEE-754 BF16 bits represent a finite value (not NaN or Inf).
 pub inline fn bf16IsFinite(bits: u16) bool {
     return (bits & 0x7F80) != 0x7F80;
@@ -214,9 +312,14 @@ pub fn describeCapabilities(geo: *const ModelGeometry) Capabilities {
     };
 }
 
+pub const DEFAULT_MAX_DECODED_BYTES: usize = security.MAX_DECODED_BYTES;
+
 pub const HydrateError = error{
     UnknownMagic,
     DecodeFailed,
+    BlobSizeLimitExceeded,
+    DecodedSizeLimitExceeded,
+    InvalidByteLimitEnv,
     NonFiniteValue,
     UnsupportedArchitecture,
     UnsupportedPosOffset,
@@ -291,8 +394,8 @@ pub const StagedRecurrentLayer = struct {
     state_f32: []f32,
 
     pub fn deinit(self: *StagedRecurrentLayer, allocator: std.mem.Allocator) void {
-        allocator.free(self.conv_f32);
-        allocator.free(self.state_f32);
+        if (self.conv_f32.len > 0) allocator.free(self.conv_f32);
+        if (self.state_f32.len > 0) allocator.free(self.state_f32);
     }
 };
 
@@ -312,6 +415,11 @@ pub const StagedHydration = struct {
     isolation_salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
     cache_variant: u64,
 
+    /// True when produced by the stat-verified hydrated-first fast path: host tensor slices are
+    /// intentionally empty because tensors are already resident in the GPU hydrated cache.
+    metadata_only: bool = false,
+    /// Optional pin lease keeping the matched GPU hydrated cache entry pinned until this staged hydration is freed.
+    residency_lease: ?HydratedResidencyLease = null,
     kv_layers: []StagedKvLayer = &.{},
     qsa_indexers: []StagedQsaIndexer = &.{},
     recurrent_layers: []StagedRecurrentLayer = &.{},
@@ -320,6 +428,7 @@ pub const StagedHydration = struct {
     ple_layer_id: u32 = 0,
     ple_conv_rows: u32 = 0,
     ple_conv_dim: u32 = 0,
+    has_ple_conv: bool = false,
     ple_conv_f32: []f32 = &.{},
     tok_hist: []i32 = &.{},
     last_h_nextn_f32: []f32 = &.{},
@@ -330,6 +439,9 @@ pub const StagedHydration = struct {
     chsp_rope_dim: u32 = 0,
 
     pub fn deinit(self: *StagedHydration) void {
+        if (self.residency_lease) |*lease| {
+            lease.release();
+        }
         for (self.kv_layers) |*l| l.deinit(self.allocator);
         if (self.kv_layers.len > 0) self.allocator.free(self.kv_layers);
         for (self.qsa_indexers) |*q| q.deinit(self.allocator);
@@ -346,7 +458,7 @@ pub const StagedHydration = struct {
     pub fn isCompletePureAttentionMkkv(self: *const StagedHydration) bool {
         return self.format == .mkkv and self.is_complete_pure_attention_mkkv and !self.sparse_swa_compacted and
             self.recurrent_layers.len == 0 and self.qsa_indexers.len == 0 and
-            self.ple_conv_f32.len == 0 and self.tok_hist.len == 0;
+            !self.has_ple_conv and self.ple_conv_f32.len == 0 and self.tok_hist.len == 0;
     }
 
     /// Compute the exact hydration slice plan against `existing_prefix` tokens already resident in the cache.
@@ -405,6 +517,138 @@ pub const StagedHydration = struct {
         if (self.page_crc32 != pinned_crc32) return error.ToctouMismatch;
         const ok = security.ctEqHex32(&self.page_sha256, pinned_sha256) catch return error.ToctouMismatch;
         if (!ok) return error.ToctouMismatch;
+    }
+
+    /// Estimate resident CPU heap bytes owned by this staged hydration (for bounded admission cache accounting).
+    pub fn estimateMemoryBytes(self: *const StagedHydration) usize {
+        var total: usize = @sizeOf(StagedHydration);
+        for (self.kv_layers) |l| {
+            total +|= l.k_bhtd_bf16.len * @sizeOf(u16) +| l.v_bhtd_bf16.len * @sizeOf(u16);
+            total +|= l.k_bhtd.len * @sizeOf(f32) +| l.v_bhtd.len * @sizeOf(f32);
+        }
+        for (self.qsa_indexers) |q| {
+            total +|= q.ring_f32.len * @sizeOf(f32) +| q.pooled_f32.len * @sizeOf(f32);
+        }
+        for (self.recurrent_layers) |r| {
+            total +|= r.conv_f32.len * @sizeOf(f32) +| r.state_f32.len * @sizeOf(f32);
+        }
+        total +|= self.ple_conv_f32.len * @sizeOf(f32);
+        total +|= self.tok_hist.len * @sizeOf(i32);
+        total +|= self.last_h_nextn_f32.len * @sizeOf(f32);
+        total +|= self.last_hidden_f32.len * @sizeOf(f32);
+        return total;
+    }
+
+    /// Deep-clone this staged hydration into `allocator` for bounded digest/immutable admission caches.
+    pub fn clone(self: *const StagedHydration, allocator: std.mem.Allocator) HydrateError!StagedHydration {
+        const kv: []StagedKvLayer = if (self.kv_layers.len > 0) (allocator.alloc(StagedKvLayer, self.kv_layers.len) catch return error.OutOfMemory) else &.{};
+        var kv_done: usize = 0;
+        errdefer {
+            for (0..kv_done) |i| kv[i].deinit(allocator);
+            if (kv.len > 0) allocator.free(kv);
+        }
+        for (self.kv_layers, 0..) |l, i| {
+            const k_bf16: []u16 = if (l.k_bhtd_bf16.len > 0) (allocator.dupe(u16, l.k_bhtd_bf16) catch return error.OutOfMemory) else &.{};
+            errdefer if (k_bf16.len > 0) allocator.free(k_bf16);
+            const v_bf16: []u16 = if (l.v_bhtd_bf16.len > 0) (allocator.dupe(u16, l.v_bhtd_bf16) catch return error.OutOfMemory) else &.{};
+            errdefer if (v_bf16.len > 0) allocator.free(v_bf16);
+            const k_f32: []f32 = if (l.k_bhtd.len > 0) (allocator.dupe(f32, l.k_bhtd) catch return error.OutOfMemory) else &.{};
+            errdefer if (k_f32.len > 0) allocator.free(k_f32);
+            const v_f32: []f32 = if (l.v_bhtd.len > 0) (allocator.dupe(f32, l.v_bhtd) catch return error.OutOfMemory) else &.{};
+            kv[i] = .{
+                .layer_id = l.layer_id,
+                .is_global = l.is_global,
+                .n_kv_heads = l.n_kv_heads,
+                .n_tokens = l.n_tokens,
+                .head_dim = l.head_dim,
+                .k_bhtd_bf16 = k_bf16,
+                .v_bhtd_bf16 = v_bf16,
+                .k_bhtd = k_f32,
+                .v_bhtd = v_f32,
+            };
+            kv_done = i + 1;
+        }
+
+        const qsa: []StagedQsaIndexer = if (self.qsa_indexers.len > 0) (allocator.alloc(StagedQsaIndexer, self.qsa_indexers.len) catch return error.OutOfMemory) else &.{};
+        var qsa_done: usize = 0;
+        errdefer {
+            for (0..qsa_done) |i| qsa[i].deinit(allocator);
+            if (qsa.len > 0) allocator.free(qsa);
+        }
+        for (self.qsa_indexers, 0..) |q, i| {
+            const ring: []f32 = if (q.ring_f32.len > 0) (allocator.dupe(f32, q.ring_f32) catch return error.OutOfMemory) else &.{};
+            errdefer if (ring.len > 0) allocator.free(ring);
+            const pool: []f32 = if (q.pooled_f32.len > 0) (allocator.dupe(f32, q.pooled_f32) catch return error.OutOfMemory) else &.{};
+            qsa[i] = .{
+                .layer_id = q.layer_id,
+                .idx_hd = q.idx_hd,
+                .pool_stride = q.pool_stride,
+                .n_pool = q.n_pool,
+                .ring_f32 = ring,
+                .pooled_f32 = pool,
+            };
+            qsa_done = i + 1;
+        }
+
+        const rec: []StagedRecurrentLayer = if (self.recurrent_layers.len > 0) (allocator.alloc(StagedRecurrentLayer, self.recurrent_layers.len) catch return error.OutOfMemory) else &.{};
+        var rec_done: usize = 0;
+        errdefer {
+            for (0..rec_done) |i| rec[i].deinit(allocator);
+            if (rec.len > 0) allocator.free(rec);
+        }
+        for (self.recurrent_layers, 0..) |r, i| {
+            const conv: []f32 = if (r.conv_f32.len > 0) (allocator.dupe(f32, r.conv_f32) catch return error.OutOfMemory) else &.{};
+            errdefer if (conv.len > 0) allocator.free(conv);
+            const st: []f32 = if (r.state_f32.len > 0) (allocator.dupe(f32, r.state_f32) catch return error.OutOfMemory) else &.{};
+            rec[i] = .{
+                .layer_id = r.layer_id,
+                .conv_rows = r.conv_rows,
+                .conv_dim = r.conv_dim,
+                .conv_f32 = conv,
+                .state_d0 = r.state_d0,
+                .state_d1 = r.state_d1,
+                .state_d2 = r.state_d2,
+                .state_f32 = st,
+            };
+            rec_done = i + 1;
+        }
+
+        const ple: []f32 = if (self.ple_conv_f32.len > 0) (allocator.dupe(f32, self.ple_conv_f32) catch return error.OutOfMemory) else &.{};
+        errdefer if (ple.len > 0) allocator.free(ple);
+        const th: []i32 = if (self.tok_hist.len > 0) (allocator.dupe(i32, self.tok_hist) catch return error.OutOfMemory) else &.{};
+        errdefer if (th.len > 0) allocator.free(th);
+        const nextn: []f32 = if (self.last_h_nextn_f32.len > 0) (allocator.dupe(f32, self.last_h_nextn_f32) catch return error.OutOfMemory) else &.{};
+        errdefer if (nextn.len > 0) allocator.free(nextn);
+        const lhid: []f32 = if (self.last_hidden_f32.len > 0) (allocator.dupe(f32, self.last_hidden_f32) catch return error.OutOfMemory) else &.{};
+
+        return .{
+            .allocator = allocator,
+            .format = self.format,
+            .version = self.version,
+            .n_tokens = self.n_tokens,
+            .pos_offset = self.pos_offset,
+            .captured_token_origin = self.captured_token_origin,
+            .sparse_swa_compacted = self.sparse_swa_compacted,
+            .is_complete_pure_attention_mkkv = self.is_complete_pure_attention_mkkv,
+            .page_crc32 = self.page_crc32,
+            .page_sha256 = self.page_sha256,
+            .isolation_salt = self.isolation_salt,
+            .cache_variant = self.cache_variant,
+            .metadata_only = self.metadata_only,
+            .kv_layers = kv,
+            .qsa_indexers = qsa,
+            .recurrent_layers = rec,
+            .ple_layer_id = self.ple_layer_id,
+            .ple_conv_rows = self.ple_conv_rows,
+            .ple_conv_dim = self.ple_conv_dim,
+            .has_ple_conv = self.has_ple_conv,
+            .ple_conv_f32 = ple,
+            .tok_hist = th,
+            .last_h_nextn_f32 = nextn,
+            .has_mtp_layer = self.has_mtp_layer,
+            .last_hidden_f32 = lhid,
+            .chsp_rope_dim = self.chsp_rope_dim,
+        };
     }
 };
 
@@ -545,15 +789,83 @@ pub const StageOptions = struct {
     pos_offset: u32 = 0,
     tenant_id: []const u8 = "",
     strict_bolt_geometry: bool = false,
-    /// Upper bound on worst-case FP32 expanded KV bytes for MKKV admission.
-    /// Defaults to `security.MAX_PAGE_BYTES` (1 GiB) to preserve mlx-serve's prior
-    /// admission ceiling even though `mongrelkv.h` v1.2.0 allows up to 4 GiB.
-    max_decoded_bytes: usize = security.MAX_PAGE_BYTES,
+    /// Optional explicit upper bound on serialized wire blob bytes.
+    /// When null, resolves `MONGRELKV_MAX_BLOB_BYTES` > `security.MAX_PAGE_BYTES` (1 GiB).
+    max_blob_bytes: ?usize = null,
+    /// Optional explicit upper bound on worst-case FP32 expanded KV bytes for MKKV admission.
+    /// When null, resolves `MONGRELKV_MAX_DECODED_BYTES` > `DEFAULT_MAX_DECODED_BYTES` (4 GiB on 64-bit).
+    max_decoded_bytes: ?usize = null,
+    /// Optional diagnostic output populated with exact full-page required byte minimums when
+    /// a blob or decoded byte ceiling is exceeded.
+    ceiling_error: ?*security.ByteCeilingExceeded = null,
     expected_model_fp: ?[32]u8 = null,
     expected_tokenizer_fp: ?[32]u8 = null,
     expected_adapter_fp: ?[32]u8 = null,
     expected_prefix_token_sha256: ?[32]u8 = null,
 };
+
+fn mapSecurityLimitError(err: security.SecurityError, is_decoded: bool) HydrateError {
+    return switch (err) {
+        error.InvalidByteLimitEnv => error.InvalidByteLimitEnv,
+        error.SizeLimitExceeded => if (is_decoded) error.DecodedSizeLimitExceeded else error.BlobSizeLimitExceeded,
+        else => error.DecodeFailed,
+    };
+}
+
+/// Zero-allocation full-page expanded FP32 byte calculation across all MKKV v1/v2 layer descriptors.
+/// Returns `null` on any structural/truncation/trailing-byte defect so malformed blobs still fail
+/// via `mk_mkkv_parse` with `error.DecodeFailed` rather than reporting bogus byte ceilings.
+pub fn inspectMkkvFullDecodedBytes(data: []const u8) ?u64 {
+    if (data.len < mk.MK_MKKV_HEADER_BYTES) return null;
+    if (!std.mem.eql(u8, data[0..4], "MKKV")) return null;
+    const version = std.mem.readInt(u16, data[4..6], .little);
+    if (version != mk.MK_MKKV_VERSION_V1 and version != mk.MK_MKKV_VERSION_V2) return null;
+    const scope_byte = data[6];
+    if (scope_byte > mk.MK_SCOPE_GENERIC_MLA) return null;
+    const n_kv_heads = std.mem.readInt(u16, data[10..12], .little);
+    const n_tokens = std.mem.readInt(u32, data[12..16], .little);
+    const n_layers = std.mem.readInt(u16, data[16..18], .little);
+    const flags = std.mem.readInt(u16, data[18..20], .little);
+    if (flags != 0 or n_tokens == 0 or n_kv_heads == 0 or n_layers == 0 or n_layers > mk.MK_MKKV_MAX_GENERIC_LAYERS) {
+        return null;
+    }
+
+    const plane_bytes: u64 = if (scope_byte == mk.MK_SCOPE_GENERIC_MLA) 4 else 8;
+    const desc_bytes: usize = if (version == mk.MK_MKKV_VERSION_V1)
+        mk.MK_MKKV_V1_LAYER_DESC_BYTES
+    else
+        mk.MK_MKKV_V2_LAYER_DESC_BYTES;
+
+    var pos: usize = mk.MK_MKKV_HEADER_BYTES;
+    var total_decoded: u64 = 0;
+    for (0..n_layers) |_| {
+        const desc_end = std.math.add(usize, pos, desc_bytes) catch return null;
+        if (desc_end > data.len) return null;
+        const d = data[pos..desc_end];
+        pos = desc_end;
+
+        const head_dim = std.mem.readInt(u16, d[2..4], .little);
+        if (head_dim == 0) return null;
+        const len_off: usize = if (version == mk.MK_MKKV_VERSION_V1) 6 else 8;
+        const k_len: usize = std.mem.readInt(u32, d[len_off..][0..4], .little);
+        const v_len: usize = std.mem.readInt(u32, d[len_off + 4 ..][0..4], .little);
+        const ks_len: usize = std.mem.readInt(u32, d[len_off + 8 ..][0..4], .little);
+        const vs_len: usize = std.mem.readInt(u32, d[len_off + 12 ..][0..4], .little);
+
+        pos = std.math.add(usize, pos, k_len) catch return null;
+        pos = std.math.add(usize, pos, v_len) catch return null;
+        pos = std.math.add(usize, pos, ks_len) catch return null;
+        pos = std.math.add(usize, pos, vs_len) catch return null;
+        if (pos > data.len) return null;
+
+        const th = std.math.mul(u64, n_tokens, n_kv_heads) catch return null;
+        const n_el = std.math.mul(u64, th, head_dim) catch return null;
+        const layer_fp32 = std.math.mul(u64, n_el, plane_bytes) catch return null;
+        total_decoded = std.math.add(u64, total_decoded, layer_fp32) catch return null;
+    }
+    if (pos != data.len) return null;
+    return total_decoded;
+}
 
 /// Phase 1: Decode, validate geometry/architecture/RoPE/finiteness, and build a complete
 /// CPU-side `StagedHydration` without mutating any live GPU/cache state.
@@ -1054,14 +1366,72 @@ fn stageMkkv(
     opts: StageOptions,
     salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
 ) HydrateError!StagedHydration {
+    const eff_max_blob = security.resolveMaxBlobBytes(opts.max_blob_bytes) catch |err| return mapSecurityLimitError(err, false);
+    const eff_max_decoded = security.resolveMaxDecodedBytes(opts.max_decoded_bytes) catch |err| return mapSecurityLimitError(err, true);
+    if (verified.bytes.len > eff_max_blob) {
+        if (opts.ceiling_error) |ce| {
+            ce.* = .{
+                .kind = .blob,
+                .required_bytes = verified.bytes.len,
+                .limit_bytes = eff_max_blob,
+                .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+            };
+        }
+        return error.BlobSizeLimitExceeded;
+    }
+    const pre_full_decoded = inspectMkkvFullDecodedBytes(verified.bytes);
+    if (pre_full_decoded) |full_decoded| {
+        if (full_decoded > eff_max_decoded) {
+            if (opts.ceiling_error) |ce| {
+                ce.* = .{
+                    .kind = .decoded,
+                    .required_bytes = full_decoded,
+                    .limit_bytes = eff_max_decoded,
+                    .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+                };
+            }
+            return error.DecodedSizeLimitExceeded;
+        }
+    }
+
     var page: mk.mk_mkkv_page_t = undefined;
-    const st = mk.mk_mkkv_parse(
+    const st = mk_mkkv_parse_with_limits(
         verified.bytes.ptr,
         verified.bytes.len,
         if (opts.strict_bolt_geometry) 1 else 0,
+        eff_max_blob,
+        eff_max_decoded,
         &page,
     );
-    if (st != mk.MK_OK) return mapCStatus(st);
+    if (st != mk.MK_OK) {
+        if (st == mk.MK_ERR_SIZE_LIMIT) {
+            if (pre_full_decoded) |full_decoded| {
+                if (full_decoded > eff_max_decoded) {
+                    if (opts.ceiling_error) |ce| {
+                        ce.* = .{
+                            .kind = .decoded,
+                            .required_bytes = full_decoded,
+                            .limit_bytes = eff_max_decoded,
+                            .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+                        };
+                    }
+                    return error.DecodedSizeLimitExceeded;
+                }
+            }
+            if (verified.bytes.len > eff_max_blob) {
+                if (opts.ceiling_error) |ce| {
+                    ce.* = .{
+                        .kind = .blob,
+                        .required_bytes = verified.bytes.len,
+                        .limit_bytes = eff_max_blob,
+                        .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+                    };
+                }
+                return error.BlobSizeLimitExceeded;
+            }
+        }
+        return mapCStatus(st);
+    }
     defer mk.mk_mkkv_page_free(&page);
 
     if (page.scope == mk.MK_SCOPE_GENERIC_MLA) return error.UnsupportedArchitecture;
@@ -1094,7 +1464,6 @@ fn stageMkkv(
         const n_el = std.math.mul(u64, th, lv.head_dim) catch return error.DecodeFailed;
         const layer_fp32 = std.math.mul(u64, n_el, 8) catch return error.DecodeFailed;
         expanded_fp32_bytes = std.math.add(u64, expanded_fp32_bytes, layer_fp32) catch return error.DecodeFailed;
-        if (expanded_fp32_bytes > opts.max_decoded_bytes) return error.DecodeFailed;
         if (lv.layer_id >= concrete_layers) return error.GeometryMismatch;
         if (seen[lv.layer_id]) return error.GeometryMismatch;
         seen[lv.layer_id] = true;
@@ -1113,6 +1482,17 @@ fn stageMkkv(
         if (lspec.head_dim > 0 and lv.head_dim != lspec.head_dim) return error.GeometryMismatch;
         const exp_kv_heads = if (lspec.n_kv_heads > 0) lspec.n_kv_heads else geo.n_kv_heads;
         if (exp_kv_heads == 0 or page.n_kv_heads != exp_kv_heads) return error.GeometryMismatch;
+    }
+    if (expanded_fp32_bytes > eff_max_decoded) {
+        if (opts.ceiling_error) |ce| {
+            ce.* = .{
+                .kind = .decoded,
+                .required_bytes = expanded_fp32_bytes,
+                .limit_bytes = eff_max_decoded,
+                .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+            };
+        }
+        return error.DecodedSizeLimitExceeded;
     }
     // `spec/MKKV-v2.md` §6: non-zero delta_pos or pos_offset MUST fail closed on pages containing local SWA layers.
     if (delta_pos != 0 and has_local) return error.UnsupportedRopeRebase;
@@ -1332,13 +1712,47 @@ fn stageMhsp(
     opts: StageOptions,
     salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
 ) HydrateError!StagedHydration {
+    const eff_max_blob = security.resolveMaxBlobBytes(opts.max_blob_bytes) catch |err| return mapSecurityLimitError(err, false);
+    const eff_max_decoded = security.resolveMaxDecodedBytes(opts.max_decoded_bytes) catch |err| return mapSecurityLimitError(err, true);
+    if (verified.bytes.len > eff_max_blob) {
+        if (opts.ceiling_error) |ce| {
+            ce.* = .{
+                .kind = .blob,
+                .required_bytes = verified.bytes.len,
+                .limit_bytes = eff_max_blob,
+                .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+            };
+        }
+        return error.BlobSizeLimitExceeded;
+    }
     // Fail closed on any architecture other than non-looped Qwen4 hybrid (`MHSP`).
     if (geo.is_looped or geo.arch != .qwen4_hybrid) return error.UnsupportedArchitecture;
     if (opts.pos_offset != 0 or verified.captured_token_origin != 0) return error.UnsupportedPosOffset;
 
     var page: mk.mk_mhsp_page_t = undefined;
-    const st = mk.mk_mhsp_decode(verified.bytes.ptr, verified.bytes.len, &page);
-    if (st != mk.MK_OK) return mapCStatus(st);
+    var required_decoded: u64 = 0;
+    const st = mk_mhsp_decode_with_limits(
+        verified.bytes.ptr,
+        verified.bytes.len,
+        eff_max_blob,
+        eff_max_decoded,
+        &page,
+        &required_decoded,
+    );
+    if (st != mk.MK_OK) {
+        if (st == mk.MK_ERR_SIZE_LIMIT and required_decoded > eff_max_decoded) {
+            if (opts.ceiling_error) |ce| {
+                ce.* = .{
+                    .kind = .decoded,
+                    .required_bytes = required_decoded,
+                    .limit_bytes = eff_max_decoded,
+                    .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+                };
+            }
+            return error.DecodedSizeLimitExceeded;
+        }
+        return mapCStatus(st);
+    }
     defer mk.mk_mhsp_page_free(&page);
 
     try verifyHybridEnvelopeFingerprints(&page.envelope, opts);
@@ -1380,6 +1794,41 @@ fn stageMhsp(
 
     const gdn_c: u32 = 2 * h.gdn_nk * h.gdn_dk + h.gdn_nv * h.gdn_dv;
     const kv_elems: usize = @as(usize, page.envelope.n_pos) * @as(usize, h.n_kv_heads) * @as(usize, h.head_dim);
+
+    // Pre-sum full-page expanded FP32 + tok_hist bytes before allocating any MHSP layer buffers.
+    var mhsp_expanded_bytes: u64 = 0;
+    mhsp_expanded_bytes = std.math.add(u64, mhsp_expanded_bytes, std.math.mul(u64, page.ple_conv_len, 4) catch return error.DecodeFailed) catch return error.DecodeFailed;
+    mhsp_expanded_bytes = std.math.add(u64, mhsp_expanded_bytes, std.math.mul(u64, page.tok_hist_len, 4) catch return error.DecodeFailed) catch return error.DecodeFailed;
+    mhsp_expanded_bytes = std.math.add(u64, mhsp_expanded_bytes, std.math.mul(u64, page.last_h_nextn_len, 4) catch return error.DecodeFailed) catch return error.DecodeFailed;
+    for (0..page.n_layer_rows) |i| {
+        const layer = page.layers[i];
+        const row = layer.row;
+        if ((row.presence & mk.MK_MHSP_PRESENCE_KV) != 0) {
+            const kv_b = std.math.mul(u64, kv_elems, 8) catch return error.DecodeFailed;
+            mhsp_expanded_bytes = std.math.add(u64, mhsp_expanded_bytes, kv_b) catch return error.DecodeFailed;
+        }
+        if ((row.presence & mk.MK_MHSP_PRESENCE_INDEXER) != 0) {
+            mhsp_expanded_bytes = std.math.add(u64, mhsp_expanded_bytes, std.math.mul(u64, layer.indexer_ring_len, 4) catch return error.DecodeFailed) catch return error.DecodeFailed;
+            mhsp_expanded_bytes = std.math.add(u64, mhsp_expanded_bytes, std.math.mul(u64, layer.indexer_pooled_len, 4) catch return error.DecodeFailed) catch return error.DecodeFailed;
+        }
+        if ((row.presence & mk.MK_MHSP_PRESENCE_CONV) != 0) {
+            mhsp_expanded_bytes = std.math.add(u64, mhsp_expanded_bytes, std.math.mul(u64, layer.gdn_conv_len, 4) catch return error.DecodeFailed) catch return error.DecodeFailed;
+        }
+        if ((row.presence & mk.MK_MHSP_PRESENCE_GDN) != 0) {
+            mhsp_expanded_bytes = std.math.add(u64, mhsp_expanded_bytes, std.math.mul(u64, layer.gdn_state_len, 4) catch return error.DecodeFailed) catch return error.DecodeFailed;
+        }
+    }
+    if (mhsp_expanded_bytes > eff_max_decoded) {
+        if (opts.ceiling_error) |ce| {
+            ce.* = .{
+                .kind = .decoded,
+                .required_bytes = mhsp_expanded_bytes,
+                .limit_bytes = eff_max_decoded,
+                .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+            };
+        }
+        return error.DecodedSizeLimitExceeded;
+    }
 
     const HybridKvJob = struct {
         k_bytes: [*c]const u8,
@@ -1612,6 +2061,7 @@ fn stageMhsp(
         .ple_layer_id = h.ple_index,
         .ple_conv_rows = (h.ple_conv_k -| 1) * h.ple_ngram,
         .ple_conv_dim = h.hc * h.hidden,
+        .has_ple_conv = ple_conv.len > 0,
         .ple_conv_f32 = ple_conv,
         .tok_hist = tok_hist,
         .last_h_nextn_f32 = nextn,
@@ -1626,13 +2076,47 @@ fn stageChsp(
     opts: StageOptions,
     salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
 ) HydrateError!StagedHydration {
+    const eff_max_blob = security.resolveMaxBlobBytes(opts.max_blob_bytes) catch |err| return mapSecurityLimitError(err, false);
+    const eff_max_decoded = security.resolveMaxDecodedBytes(opts.max_decoded_bytes) catch |err| return mapSecurityLimitError(err, true);
+    if (verified.bytes.len > eff_max_blob) {
+        if (opts.ceiling_error) |ce| {
+            ce.* = .{
+                .kind = .blob,
+                .required_bytes = verified.bytes.len,
+                .limit_bytes = eff_max_blob,
+                .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+            };
+        }
+        return error.BlobSizeLimitExceeded;
+    }
     // Fail closed on any architecture other than Nemotron-H / Cascade 3 (`CHSP`).
     if (geo.arch != .nemotron_h_cascade) return error.UnsupportedArchitecture;
     if (opts.pos_offset != 0 or verified.captured_token_origin != 0) return error.UnsupportedPosOffset;
 
     var page: mk.mk_chsp_page_t = undefined;
-    const st = mk.mk_chsp_decode(verified.bytes.ptr, verified.bytes.len, &page);
-    if (st != mk.MK_OK) return mapCStatus(st);
+    var required_decoded: u64 = 0;
+    const st = mk_chsp_decode_with_limits(
+        verified.bytes.ptr,
+        verified.bytes.len,
+        eff_max_blob,
+        eff_max_decoded,
+        &page,
+        &required_decoded,
+    );
+    if (st != mk.MK_OK) {
+        if (st == mk.MK_ERR_SIZE_LIMIT and required_decoded > eff_max_decoded) {
+            if (opts.ceiling_error) |ce| {
+                ce.* = .{
+                    .kind = .decoded,
+                    .required_bytes = required_decoded,
+                    .limit_bytes = eff_max_decoded,
+                    .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+                };
+            }
+            return error.DecodedSizeLimitExceeded;
+        }
+        return mapCStatus(st);
+    }
     defer mk.mk_chsp_page_free(&page);
 
     try verifyHybridEnvelopeFingerprints(&page.envelope, opts);
@@ -1679,6 +2163,29 @@ fn stageChsp(
 
     if (mamba_ids.items.len != page.n_mamba_layers or attn_ids.items.len != page.n_attn_layers) {
         return error.GeometryMismatch;
+    }
+
+    // Pre-sum full-page expanded FP32 bytes before allocating any CHSP layer buffers.
+    var chsp_expanded_bytes: u64 = std.math.mul(u64, page.last_hidden_len, 4) catch return error.DecodeFailed;
+    for (0..page.n_mamba_layers) |i| {
+        const ml = page.mamba_layers[i];
+        chsp_expanded_bytes = std.math.add(u64, chsp_expanded_bytes, std.math.mul(u64, ml.conv_len, 4) catch return error.DecodeFailed) catch return error.DecodeFailed;
+        chsp_expanded_bytes = std.math.add(u64, chsp_expanded_bytes, std.math.mul(u64, ml.ssm_len, 4) catch return error.DecodeFailed) catch return error.DecodeFailed;
+    }
+    const chsp_kv_elems = std.math.mul(u64, page.envelope.n_pos, std.math.mul(u64, h.n_kv_heads, h.head_dim) catch return error.DecodeFailed) catch return error.DecodeFailed;
+    const chsp_kv_layer_bytes = std.math.mul(u64, chsp_kv_elems, 8) catch return error.DecodeFailed;
+    const chsp_all_kv_bytes = std.math.mul(u64, chsp_kv_layer_bytes, page.n_attn_layers) catch return error.DecodeFailed;
+    chsp_expanded_bytes = std.math.add(u64, chsp_expanded_bytes, chsp_all_kv_bytes) catch return error.DecodeFailed;
+    if (chsp_expanded_bytes > eff_max_decoded) {
+        if (opts.ceiling_error) |ce| {
+            ce.* = .{
+                .kind = .decoded,
+                .required_bytes = chsp_expanded_bytes,
+                .limit_bytes = eff_max_decoded,
+                .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+            };
+        }
+        return error.DecodedSizeLimitExceeded;
     }
 
     var rec_layers = allocator.alloc(StagedRecurrentLayer, page.n_mamba_layers) catch return error.OutOfMemory;

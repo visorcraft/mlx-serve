@@ -31,7 +31,7 @@ pub fn addPreviewTest(b: *std.Build, target: std.Build.ResolvedTarget) void {
 pub fn addMongrelKvTest(b: *std.Build, target: std.Build.ResolvedTarget) void {
     const mk_c = libs.mongrelKvCModule(b, target, .Debug);
     const mod = b.createModule(.{
-        .root_source_file = b.path("src/sdk/mongrelkv/conformance_test.zig"),
+        .root_source_file = b.path("src/mongrelkv_tests.zig"),
         .target = target,
         .optimize = .Debug,
         .link_libc = true,

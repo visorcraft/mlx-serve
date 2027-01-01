@@ -3,10 +3,15 @@
 //! Consumes the canonical C11 `mongrelkv.h` library directly (zero duplicated codec/crypto).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mk = @import("mongrelkv_c");
+const env = @import("../../env.zig");
 
 pub const MAX_PAGE_BYTES: usize = @intCast(mk.MK_MAX_PAGE_BYTES);
-pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DECODED_BYTES: usize = @intCast(mk.MK_MAX_DECODED_BYTES);
+pub const HARD_MAX_PAGE_BYTES: usize = @intCast(mk.MK_HARD_MAX_PAGE_BYTES);
+pub const HARD_MAX_DECODED_BYTES: usize = @intCast(mk.MK_HARD_MAX_DECODED_BYTES);
+pub const MAX_MANIFEST_BYTES: usize = @intCast(mk.MK_MAX_MANIFEST_BYTES);
 pub const BASE_FINGERPRINT_FILENAME = "mindfall_base_fingerprint.json";
 pub const BASE_FINGERPRINT_SCHEMA_V1 = "mindfall.base_vo_fingerprint.v1";
 pub const BASE_FINGERPRINT_SCHEMA_V2 = "mindfall.base_vo_fingerprint.v2";
@@ -20,6 +25,7 @@ pub const SecurityError = error{
     PathEscapesAllowlist,
     FileReadFailed,
     SizeLimitExceeded,
+    InvalidByteLimitEnv,
     InvalidManifestJson,
     InvalidHmacKey,
     ManifestHmacMismatch,
@@ -40,6 +46,200 @@ pub const SecurityError = error{
     InvalidHexDigest,
     InvalidBase64,
     OutOfMemory,
+};
+
+pub const ByteCeilingKind = enum {
+    blob,
+    decoded,
+};
+
+pub const BlobCeilingSource = enum {
+    page_limit,
+    page_explicit_limit,
+    inline_explicit_limit,
+    inline_env_limit,
+    inline_explicit_and_page_explicit_limits,
+    inline_explicit_and_page_env_limits,
+    inline_env_and_page_explicit_limits,
+    inline_env_and_page_env_limits,
+};
+
+/// Exact full-page byte ceiling diagnostic populated whenever a blob or decoded FP32 cap is exceeded.
+pub const ByteCeilingExceeded = struct {
+    kind: ByteCeilingKind,
+    required_bytes: u64,
+    limit_bytes: usize,
+    hard_max_bytes: usize,
+    blob_source: BlobCeilingSource = .page_limit,
+
+    pub fn formatHint(self: ByteCeilingExceeded, buf: []u8) []const u8 {
+        if (self.required_bytes > self.hard_max_bytes) {
+            return std.fmt.bufPrint(
+                buf,
+                "exceeds hard maximum {d} bytes",
+                .{self.hard_max_bytes},
+            ) catch buf[0..0];
+        }
+        return switch (self.kind) {
+            .blob => switch (self.blob_source) {
+                .page_limit => std.fmt.bufPrint(
+                    buf,
+                    "set MONGRELKV_MAX_BLOB_BYTES to at least {d} or pass max_page_bytes={d} to override",
+                    .{ self.required_bytes, self.required_bytes },
+                ) catch buf[0..0],
+                .page_explicit_limit => std.fmt.bufPrint(
+                    buf,
+                    "pass max_page_bytes={d} to override",
+                    .{self.required_bytes},
+                ) catch buf[0..0],
+                .inline_explicit_limit => std.fmt.bufPrint(
+                    buf,
+                    "pass max_inline_bytes={d} to override",
+                    .{self.required_bytes},
+                ) catch buf[0..0],
+                .inline_env_limit => std.fmt.bufPrint(
+                    buf,
+                    "set MONGRELKV_MAX_BLOB_BYTES to at least {d} or pass max_inline_bytes={d} to override",
+                    .{ self.required_bytes, self.required_bytes },
+                ) catch buf[0..0],
+                .inline_explicit_and_page_explicit_limits => std.fmt.bufPrint(
+                    buf,
+                    "pass max_inline_bytes={d} and max_page_bytes={d} to override",
+                    .{ self.required_bytes, self.required_bytes },
+                ) catch buf[0..0],
+                .inline_explicit_and_page_env_limits => std.fmt.bufPrint(
+                    buf,
+                    "pass max_inline_bytes={d} and either set MONGRELKV_MAX_BLOB_BYTES to at least {d} or pass max_page_bytes={d} to override",
+                    .{ self.required_bytes, self.required_bytes, self.required_bytes },
+                ) catch buf[0..0],
+                .inline_env_and_page_explicit_limits => std.fmt.bufPrint(
+                    buf,
+                    "pass max_page_bytes={d} and either set MONGRELKV_MAX_BLOB_BYTES to at least {d} or pass max_inline_bytes={d} to override",
+                    .{ self.required_bytes, self.required_bytes, self.required_bytes },
+                ) catch buf[0..0],
+                .inline_env_and_page_env_limits => std.fmt.bufPrint(
+                    buf,
+                    "set MONGRELKV_MAX_BLOB_BYTES to at least {d}, or pass both max_inline_bytes={d} and max_page_bytes={d} to override",
+                    .{ self.required_bytes, self.required_bytes, self.required_bytes },
+                ) catch buf[0..0],
+            },
+            .decoded => std.fmt.bufPrint(
+                buf,
+                "set MONGRELKV_MAX_DECODED_BYTES to at least {d} or pass max_decoded_bytes={d} to override",
+                .{ self.required_bytes, self.required_bytes },
+            ) catch buf[0..0],
+        };
+    }
+
+    pub fn formatMessage(self: ByteCeilingExceeded, buf: []u8) []const u8 {
+        var hint_buf: [256]u8 = undefined;
+        const hint = self.formatHint(&hint_buf);
+        return switch (self.kind) {
+            .blob => std.fmt.bufPrint(
+                buf,
+                "MongrelKV blob size {d} bytes exceeds limit {d} ({s})",
+                .{ self.required_bytes, self.limit_bytes, hint },
+            ) catch buf[0..0],
+            .decoded => std.fmt.bufPrint(
+                buf,
+                "MongrelKV expanded FP32 size {d} bytes exceeds limit {d} ({s})",
+                .{ self.required_bytes, self.limit_bytes, hint },
+            ) catch buf[0..0],
+        };
+    }
+};
+
+fn parseByteLimitEnvStrict(raw_opt: ?[:0]const u8, default_bytes: usize, hard_max: usize) SecurityError!usize {
+    const raw = raw_opt orelse return default_bytes;
+    if (raw.len == 0) return error.InvalidByteLimitEnv;
+    var acc: u64 = 0;
+    for (raw) |ch| {
+        if (ch < '0' or ch > '9') return error.InvalidByteLimitEnv;
+        const d: u64 = ch - '0';
+        if (acc > (@as(u64, hard_max) - d) / 10) return error.InvalidByteLimitEnv;
+        acc = acc * 10 + d;
+    }
+    if (acc == 0 or acc > @as(u64, hard_max)) return error.InvalidByteLimitEnv;
+    return @intCast(acc);
+}
+
+/// Resolve effective serialized blob ceiling (`explicit` > `MONGRELKV_MAX_BLOB_BYTES` > `MAX_PAGE_BYTES`),
+/// failing closed on invalid environment values or out-of-range explicit bounds.
+pub fn resolveMaxBlobBytes(explicit: ?usize) SecurityError!usize {
+    const env_limit = try parseByteLimitEnvStrict(env.span(.MONGRELKV_MAX_BLOB_BYTES), MAX_PAGE_BYTES, HARD_MAX_PAGE_BYTES);
+    if (explicit) |v| {
+        if (v == 0 or v > HARD_MAX_PAGE_BYTES) return error.SizeLimitExceeded;
+        return v;
+    }
+    return env_limit;
+}
+
+/// Resolve effective expanded FP32 ceiling (`explicit` > `MONGRELKV_MAX_DECODED_BYTES` > `MAX_DECODED_BYTES`),
+/// failing closed on invalid environment values or out-of-range explicit bounds.
+pub fn resolveMaxDecodedBytes(explicit: ?usize) SecurityError!usize {
+    const env_limit = try parseByteLimitEnvStrict(env.span(.MONGRELKV_MAX_DECODED_BYTES), MAX_DECODED_BYTES, HARD_MAX_DECODED_BYTES);
+    if (explicit) |v| {
+        if (v == 0 or v > HARD_MAX_DECODED_BYTES) return error.SizeLimitExceeded;
+        return v;
+    }
+    return env_limit;
+}
+
+pub const FileStatIdentity = struct {
+    dev: u64 = 0,
+    ino: u64 = 0,
+    size: u64 = 0,
+    mtime_sec: i64 = 0,
+    mtime_nsec: i64 = 0,
+    ctime_sec: i64 = 0,
+    ctime_nsec: i64 = 0,
+
+    pub fn eql(a: FileStatIdentity, b: FileStatIdentity) bool {
+        return a.dev == b.dev and
+            a.ino == b.ino and
+            a.size == b.size and
+            a.mtime_sec == b.mtime_sec and
+            a.mtime_nsec == b.mtime_nsec and
+            a.ctime_sec == b.ctime_sec and
+            a.ctime_nsec == b.ctime_nsec;
+    }
+};
+
+pub const BundleStatIdentity = struct {
+    page: FileStatIdentity,
+    has_manifest: bool = false,
+    manifest: FileStatIdentity = .{},
+    has_raw: bool = false,
+    raw: FileStatIdentity = .{},
+
+    pub fn eql(a: BundleStatIdentity, b: BundleStatIdentity) bool {
+        if (!a.page.eql(b.page)) return false;
+        if (a.has_manifest != b.has_manifest) return false;
+        if (a.has_manifest and !a.manifest.eql(b.manifest)) return false;
+        if (a.has_raw != b.has_raw) return false;
+        if (a.has_raw and !a.raw.eql(b.raw)) return false;
+        return true;
+    }
+};
+
+pub const ConfinedBundleRaw = struct {
+    page_bytes: []u8,
+    page_crc32: u32,
+    page_sha256: [64]u8,
+    manifest_json: ?[]u8 = null,
+    manifest_sha256: ?[64]u8 = null,
+    raw_bytes: ?[]u8 = null,
+    raw_sha256: ?[64]u8 = null,
+    /// Present only when every file in the bundle passed pre-read == post-read `fstat(fd)`
+    /// identity verification so torn mid-read writes can never poison path metadata.
+    stable_bundle_id: ?BundleStatIdentity = null,
+
+    pub fn deinit(self: *ConfinedBundleRaw, allocator: std.mem.Allocator) void {
+        if (self.page_bytes.len > 0) allocator.free(self.page_bytes);
+        if (self.manifest_json) |m| allocator.free(m);
+        if (self.raw_bytes) |r| allocator.free(r);
+        self.* = undefined;
+    }
 };
 
 /// Cached result of probing `<model_dir>/mindfall_base_fingerprint.json` once per loaded model.
@@ -82,8 +282,8 @@ pub const ManifestInfo = struct {
 pub const Policy = struct {
     allowed_dirs: []const []const u8 = &.{},
     allow_inline_pages: bool = false,
-    max_inline_bytes: usize = MAX_PAGE_BYTES,
-    max_page_bytes: usize = MAX_PAGE_BYTES,
+    max_inline_bytes: ?usize = null,
+    max_page_bytes: ?usize = null,
     max_manifest_bytes: usize = MAX_MANIFEST_BYTES,
     hmac_key: ?[]const u8 = null,
     require_manifest: bool = false,
@@ -110,11 +310,14 @@ pub const VerifiedPage = struct {
     sha256_hex: [64]u8,
     captured_token_origin: u32 = 0,
     has_manifest: bool = false,
+    manifest_sha256: ?[64]u8 = null,
+    raw_sha256: ?[64]u8 = null,
     valid_from_ts: i64 = 0,
     valid_to_ts: i64 = 0,
     system_prompt_sha256: ?[64]u8 = null,
     vo_basis_sha256: ?[64]u8 = null,
     is_oscar_rv_folded: ?bool = null,
+    stable_bundle_id: ?BundleStatIdentity = null,
 
     pub fn deinit(self: *VerifiedPage, allocator: std.mem.Allocator) void {
         allocator.free(self.bytes);
@@ -229,7 +432,366 @@ pub const ConfinedRead = struct {
     matched_dir: []const u8,
 };
 
-/// Confined POSIX regular-file read via `mk_read_file_confined` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
+const ConfinedParent = struct {
+    dir_fd: std.c.fd_t,
+    leaf_buf: [256]u8,
+    leaf_len: usize,
+
+    fn leafSlice(self: *const ConfinedParent) []const u8 {
+        return self.leaf_buf[0..self.leaf_len];
+    }
+
+    fn close(self: *ConfinedParent) void {
+        if (self.dir_fd >= 0) {
+            _ = std.c.close(self.dir_fd);
+            self.dir_fd = -1;
+        }
+    }
+};
+
+fn statFdIdentity(
+    fd: std.c.fd_t,
+    max_bytes_opt: ?usize,
+    is_blob_ceiling: bool,
+    ceiling_out: ?*ByteCeilingExceeded,
+) SecurityError!FileStatIdentity {
+    if (comptime builtin.os.tag == .windows) return error.FileReadFailed;
+    if (comptime builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.c.statx(
+            fd,
+            "",
+            std.os.linux.AT.EMPTY_PATH,
+            .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true, .MTIME = true, .CTIME = true },
+            &stx,
+        );
+        if (rc != 0) return error.FileReadFailed;
+        if (!stx.mask.TYPE or !stx.mask.INO or !stx.mask.SIZE or !stx.mask.MTIME or !stx.mask.CTIME) {
+            return error.FileReadFailed;
+        }
+        if ((@as(u32, stx.mode) & std.posix.S.IFMT) != std.posix.S.IFREG) return error.PathEscapesAllowlist;
+        if (max_bytes_opt) |max_bytes| {
+            if (stx.size > max_bytes) {
+                if (is_blob_ceiling) if (ceiling_out) |ce| {
+                    ce.* = .{
+                        .kind = .blob,
+                        .required_bytes = stx.size,
+                        .limit_bytes = max_bytes,
+                        .hard_max_bytes = HARD_MAX_PAGE_BYTES,
+                    };
+                };
+                return error.SizeLimitExceeded;
+            }
+        }
+        return .{
+            .dev = (@as(u64, stx.dev_major) << 32) | @as(u64, stx.dev_minor),
+            .ino = stx.ino,
+            .size = stx.size,
+            .mtime_sec = stx.mtime.sec,
+            .mtime_nsec = stx.mtime.nsec,
+            .ctime_sec = stx.ctime.sec,
+            .ctime_nsec = stx.ctime.nsec,
+        };
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return error.FileReadFailed;
+        if ((@as(u32, @intCast(st.mode)) & std.posix.S.IFMT) != std.posix.S.IFREG) return error.PathEscapesAllowlist;
+        if (st.size < 0) return error.FileReadFailed;
+        const size_u64: u64 = @intCast(st.size);
+        if (max_bytes_opt) |max_bytes| {
+            if (size_u64 > max_bytes) {
+                if (is_blob_ceiling) if (ceiling_out) |ce| {
+                    ce.* = .{
+                        .kind = .blob,
+                        .required_bytes = size_u64,
+                        .limit_bytes = max_bytes,
+                        .hard_max_bytes = HARD_MAX_PAGE_BYTES,
+                    };
+                };
+                return error.SizeLimitExceeded;
+            }
+        }
+        const dev_u64: u64 = switch (@typeInfo(@TypeOf(st.dev))) {
+            .int => |info| if (info.signedness == .signed)
+                @as(u64, @as(std.meta.Int(.unsigned, info.bits), @bitCast(st.dev)))
+            else
+                @as(u64, st.dev),
+            else => @compileError("unexpected st.dev type"),
+        };
+        const mt = st.mtime();
+        const ct = st.ctime();
+        return .{
+            .dev = dev_u64,
+            .ino = @intCast(st.ino),
+            .size = size_u64,
+            .mtime_sec = @intCast(mt.sec),
+            .mtime_nsec = @intCast(mt.nsec),
+            .ctime_sec = @intCast(ct.sec),
+            .ctime_nsec = @intCast(ct.nsec),
+        };
+    }
+}
+
+fn statDirFdIsDir(fd: std.c.fd_t) SecurityError!bool {
+    if (comptime builtin.os.tag == .windows) return error.FileReadFailed;
+    if (comptime builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        if (std.c.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true }, &stx) != 0) {
+            return error.FileReadFailed;
+        }
+        return (@as(u32, stx.mode) & std.posix.S.IFMT) == std.posix.S.IFDIR;
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return error.FileReadFailed;
+        return (@as(u32, @intCast(st.mode)) & std.posix.S.IFMT) == std.posix.S.IFDIR;
+    }
+}
+
+fn openConfinedParentDirFd(
+    allocator: std.mem.Allocator,
+    allowed_dir: []const u8,
+    req_path: []const u8,
+) SecurityError!ConfinedParent {
+    if (comptime builtin.os.tag == .windows) return error.FileReadFailed;
+    if (allowed_dir.len == 0 or req_path.len == 0) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, allowed_dir, 0) != null or std.mem.indexOfScalar(u8, req_path, 0) != null) {
+        return error.InvalidPath;
+    }
+    if (req_path[0] == '~' or std.mem.indexOfScalar(u8, req_path, '\\') != null or req_path[req_path.len - 1] == '/') {
+        return error.PathEscapesAllowlist;
+    }
+
+    const root_z = allocator.dupeSentinel(u8, allowed_dir, 0) catch return error.OutOfMemory;
+    defer allocator.free(root_z);
+
+    var dir_fd = std.c.open(root_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (dir_fd < 0) {
+        const err_no = std.c._errno().*;
+        if (err_no == @backingInt(std.c.E.NOTDIR) or err_no == @backingInt(std.c.E.ACCES) or err_no == @backingInt(std.c.E.LOOP)) {
+            return error.PathEscapesAllowlist;
+        }
+        return error.FileReadFailed;
+    }
+    errdefer if (dir_fd >= 0) {
+        _ = std.c.close(dir_fd);
+    };
+    if (!try statDirFdIsDir(dir_fd)) return error.PathEscapesAllowlist;
+
+    var rel: ?[]const u8 = null;
+    if (req_path[0] == '/') {
+        var raw_root_len = allowed_dir.len;
+        while (raw_root_len > 1 and allowed_dir[raw_root_len - 1] == '/') raw_root_len -= 1;
+        if (raw_root_len == 1 and allowed_dir[0] == '/') {
+            rel = req_path[1..];
+        } else if (allowed_dir[0] == '/' and
+            req_path.len > raw_root_len and
+            std.mem.eql(u8, req_path[0..raw_root_len], allowed_dir[0..raw_root_len]) and
+            req_path[raw_root_len] == '/')
+        {
+            rel = req_path[raw_root_len + 1 ..];
+        } else {
+            var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (std.c.realpath(root_z.ptr, &resolved_buf)) |rp| {
+                const canon_full = std.mem.span(rp);
+                var canon_len = canon_full.len;
+                while (canon_len > 1 and canon_full[canon_len - 1] == '/') canon_len -= 1;
+                if (canon_len == 1 and canon_full[0] == '/') {
+                    rel = req_path[1..];
+                } else if (req_path.len > canon_len and
+                    std.mem.eql(u8, req_path[0..canon_len], canon_full[0..canon_len]) and
+                    req_path[canon_len] == '/')
+                {
+                    rel = req_path[canon_len + 1 ..];
+                }
+            }
+        }
+        if (rel == null or rel.?.len == 0) return error.PathEscapesAllowlist;
+    } else {
+        rel = req_path;
+    }
+
+    var rest = rel.?;
+    while (rest.len > 0) {
+        const slash_idx = std.mem.indexOfScalar(u8, rest, '/');
+        const comp = if (slash_idx) |si| rest[0..si] else rest;
+        const is_last = (slash_idx == null);
+        if (comp.len == 0 or comp.len >= 256) return error.PathEscapesAllowlist;
+        if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return error.PathEscapesAllowlist;
+
+        if (!is_last) {
+            var comp_buf: [256]u8 = undefined;
+            @memcpy(comp_buf[0..comp.len], comp);
+            comp_buf[comp.len] = 0;
+            const comp_z: [*:0]const u8 = @ptrCast(&comp_buf);
+            const next_fd = std.c.openat(
+                dir_fd,
+                comp_z,
+                .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+                @as(std.c.mode_t, 0),
+            );
+            if (next_fd < 0) {
+                const err_no = std.c._errno().*;
+                if (err_no == @backingInt(std.c.E.LOOP) or err_no == @backingInt(std.c.E.NOTDIR) or err_no == @backingInt(std.c.E.ACCES)) {
+                    return error.PathEscapesAllowlist;
+                }
+                return error.FileReadFailed;
+            }
+            _ = std.c.close(dir_fd);
+            dir_fd = next_fd;
+            rest = rest[slash_idx.? + 1 ..];
+            if (rest.len == 0) return error.PathEscapesAllowlist;
+        } else {
+            var out: ConfinedParent = .{
+                .dir_fd = dir_fd,
+                .leaf_buf = undefined,
+                .leaf_len = comp.len,
+            };
+            @memcpy(out.leaf_buf[0..comp.len], comp);
+            out.leaf_buf[comp.len] = 0;
+            dir_fd = -1;
+            return out;
+        }
+    }
+    return error.PathEscapesAllowlist;
+}
+
+/// Open a leaf inside pinned `dir_fd` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+/// and fstat the open descriptor (enforcing `S_ISREG`, live readability, and `max_bytes`)
+/// without reading any file contents.
+fn statLeafInDirFd(
+    dir_fd: std.c.fd_t,
+    leaf: []const u8,
+    max_bytes: usize,
+    optional: bool,
+    is_blob_ceiling: bool,
+    ceiling_out: ?*ByteCeilingExceeded,
+) SecurityError!?FileStatIdentity {
+    if (leaf.len == 0 or leaf.len >= 256 or std.mem.indexOfScalar(u8, leaf, 0) != null) return error.InvalidPath;
+    var leaf_buf: [256]u8 = undefined;
+    @memcpy(leaf_buf[0..leaf.len], leaf);
+    leaf_buf[leaf.len] = 0;
+    const leaf_z: [*:0]const u8 = @ptrCast(&leaf_buf);
+
+    const leaf_fd = std.c.openat(
+        dir_fd,
+        leaf_z,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
+        @as(std.c.mode_t, 0),
+    );
+    if (leaf_fd < 0) {
+        const err_no = std.c._errno().*;
+        if (optional and err_no == @backingInt(std.c.E.NOENT)) return null;
+        if (err_no == @backingInt(std.c.E.LOOP) or
+            err_no == @backingInt(std.c.E.ACCES) or
+            err_no == @backingInt(std.c.E.PERM) or
+            err_no == @backingInt(std.c.E.ISDIR) or
+            err_no == @backingInt(std.c.E.NOTDIR) or
+            err_no == @backingInt(std.c.E.NXIO) or
+            err_no == @backingInt(std.c.E.OPNOTSUPP))
+        {
+            return error.PathEscapesAllowlist;
+        }
+        return error.FileReadFailed;
+    }
+    defer _ = std.c.close(leaf_fd);
+    return try statFdIdentity(leaf_fd, max_bytes, is_blob_ceiling, ceiling_out);
+}
+
+const LeafReadWithId = struct {
+    bytes: []u8,
+    stable_id: ?FileStatIdentity,
+};
+
+fn readLeafInDirFdWithId(
+    allocator: std.mem.Allocator,
+    dir_fd: std.c.fd_t,
+    leaf: []const u8,
+    max_bytes: usize,
+    optional: bool,
+    is_blob_ceiling: bool,
+    ceiling_out: ?*ByteCeilingExceeded,
+) SecurityError!?LeafReadWithId {
+    if (leaf.len == 0 or leaf.len >= 256 or std.mem.indexOfScalar(u8, leaf, 0) != null) return error.InvalidPath;
+    if (max_bytes == 0 or max_bytes > HARD_MAX_PAGE_BYTES) return error.SizeLimitExceeded;
+    var leaf_buf: [256]u8 = undefined;
+    @memcpy(leaf_buf[0..leaf.len], leaf);
+    leaf_buf[leaf.len] = 0;
+    const leaf_z: [*:0]const u8 = @ptrCast(&leaf_buf);
+
+    const leaf_fd = std.c.openat(
+        dir_fd,
+        leaf_z,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
+        @as(std.c.mode_t, 0),
+    );
+    if (leaf_fd < 0) {
+        const err_no = std.c._errno().*;
+        if (optional and err_no == @backingInt(std.c.E.NOENT)) return null;
+        if (err_no == @backingInt(std.c.E.LOOP) or
+            err_no == @backingInt(std.c.E.ACCES) or
+            err_no == @backingInt(std.c.E.PERM) or
+            err_no == @backingInt(std.c.E.ISDIR) or
+            err_no == @backingInt(std.c.E.NOTDIR) or
+            err_no == @backingInt(std.c.E.NXIO) or
+            err_no == @backingInt(std.c.E.OPNOTSUPP))
+        {
+            return error.PathEscapesAllowlist;
+        }
+        return error.FileReadFailed;
+    }
+    defer _ = std.c.close(leaf_fd);
+
+    const id_pre = try statFdIdentity(leaf_fd, max_bytes, is_blob_ceiling, ceiling_out);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (id_pre.size > 0) {
+        out.ensureTotalCapacity(allocator, @intCast(id_pre.size)) catch return error.OutOfMemory;
+    }
+
+    var chunk: [16384]u8 = undefined;
+    while (true) {
+        const n = std.c.read(leaf_fd, &chunk, chunk.len);
+        if (n < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return error.FileReadFailed;
+        }
+        if (n == 0) break;
+        const nu: usize = @intCast(n);
+        if (nu > max_bytes - out.items.len) {
+            if (is_blob_ceiling) if (ceiling_out) |ce| {
+                const observed: u64 = @as(u64, out.items.len) + @as(u64, nu);
+                if (statFdIdentity(leaf_fd, null, false, null)) |post| {
+                    ce.* = .{
+                        .kind = .blob,
+                        .required_bytes = @max(observed, post.size),
+                        .limit_bytes = max_bytes,
+                        .hard_max_bytes = HARD_MAX_PAGE_BYTES,
+                    };
+                } else |_| {}
+            };
+            return error.SizeLimitExceeded;
+        }
+        out.appendSlice(allocator, chunk[0..nu]) catch return error.OutOfMemory;
+    }
+
+    const id_post_opt: ?FileStatIdentity = statFdIdentity(leaf_fd, max_bytes, false, null) catch null;
+    const bytes = out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    const stable_id: ?FileStatIdentity = if (id_post_opt) |id_post|
+        if (id_pre.eql(id_post) and bytes.len == id_post.size) id_post else null
+    else
+        null;
+    return .{ .bytes = bytes, .stable_id = stable_id };
+}
+
+fn stemLenOfLeaf(leaf: []const u8) usize {
+    if (std.mem.lastIndexOfScalar(u8, leaf, '.')) |dot| {
+        if (dot > 0) return dot;
+    }
+    return leaf.len;
+}
+
+/// Confined POSIX regular-file read (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
 /// component-wise `openat(..., O_NOFOLLOW)`, `fstat(S_ISREG)`, and strict `max_bytes` cap).
 pub fn readFileConfined(
     allocator: std.mem.Allocator,
@@ -239,30 +801,29 @@ pub fn readFileConfined(
 ) SecurityError!ConfinedRead {
     if (allowed_dirs.len == 0) return error.DiskLoadingDisabled;
     try validatePathSyntax(req_path);
-    if (max_bytes == 0 or max_bytes > MAX_PAGE_BYTES) return error.SizeLimitExceeded;
-
-    const req_z = allocator.dupeSentinel(u8, req_path, 0) catch return error.OutOfMemory;
-    defer allocator.free(req_z);
+    if (max_bytes == 0 or max_bytes > HARD_MAX_PAGE_BYTES) return error.SizeLimitExceeded;
 
     var saw_security = false;
     var saw_size_limit = false;
     for (allowed_dirs) |dir| {
         if (dir.len == 0) continue;
         if (std.mem.indexOfScalar(u8, dir, 0) != null) continue;
-        const dir_z = allocator.dupeSentinel(u8, dir, 0) catch return error.OutOfMemory;
-        defer allocator.free(dir_z);
+        var parent = openConfinedParentDirFd(allocator, dir, req_path) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.PathEscapesAllowlist or err == error.InvalidPath) saw_security = true;
+            continue;
+        };
+        defer parent.close();
 
-        var raw_ptr: ?[*]u8 = null;
-        var raw_len: usize = 0;
-        const st = mk.mk_read_file_confined(dir_z.ptr, req_z.ptr, max_bytes, &raw_ptr, &raw_len);
-        if (st == mk.MK_OK) {
-            defer mk.mk_free(raw_ptr);
-            const copy = allocator.alloc(u8, raw_len) catch return error.OutOfMemory;
-            if (raw_len > 0) @memcpy(copy, raw_ptr.?[0..raw_len]);
-            return .{ .bytes = copy, .matched_dir = dir };
+        const res = readLeafInDirFdWithId(allocator, parent.dir_fd, parent.leafSlice(), max_bytes, false, false, null) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.SizeLimitExceeded) saw_size_limit = true;
+            if (err == error.PathEscapesAllowlist) saw_security = true;
+            continue;
+        };
+        if (res) |r| {
+            return .{ .bytes = r.bytes, .matched_dir = dir };
         }
-        if (st == mk.MK_ERR_SIZE_LIMIT) saw_size_limit = true;
-        if (st == mk.MK_ERR_SECURITY) saw_security = true;
     }
     if (saw_size_limit) return error.SizeLimitExceeded;
     if (saw_security) return error.PathEscapesAllowlist;
@@ -277,23 +838,15 @@ fn tryReadConfinedSibling(
     max_bytes: usize,
 ) SecurityError!?[]u8 {
     try validatePathSyntax(rel_path);
-    const dir_z = allocator.dupeSentinel(u8, allowed_dir, 0) catch return error.OutOfMemory;
-    defer allocator.free(dir_z);
-    const req_z = allocator.dupeSentinel(u8, rel_path, 0) catch return error.OutOfMemory;
-    defer allocator.free(req_z);
-
-    var raw_ptr: ?[*]u8 = null;
-    var raw_len: usize = 0;
-    const st = mk.mk_read_file_confined(dir_z.ptr, req_z.ptr, max_bytes, &raw_ptr, &raw_len);
-    if (st == mk.MK_OK) {
-        defer mk.mk_free(raw_ptr);
-        const copy = allocator.alloc(u8, raw_len) catch return error.OutOfMemory;
-        if (raw_len > 0) @memcpy(copy, raw_ptr.?[0..raw_len]);
-        return copy;
-    }
-    if (st == mk.MK_ERR_SIZE_LIMIT) return error.SizeLimitExceeded;
-    if (st == mk.MK_ERR_SECURITY) return error.PathEscapesAllowlist;
-    return null;
+    var parent = openConfinedParentDirFd(allocator, allowed_dir, rel_path) catch |err| {
+        return switch (err) {
+            error.OutOfMemory, error.PathEscapesAllowlist, error.InvalidPath => err,
+            else => null,
+        };
+    };
+    defer parent.close();
+    const res = try readLeafInDirFdWithId(allocator, parent.dir_fd, parent.leafSlice(), max_bytes, true, false, null);
+    return if (res) |r| r.bytes else null;
 }
 
 /// Strict parser for `mindfall_base_fingerprint.json` (and embedded `base_fingerprint` manifest object).
@@ -520,7 +1073,28 @@ pub fn verifyPageAndManifest(
     raw_bytes: ?[]const u8,
     policy: Policy,
 ) SecurityError!VerifiedPage {
-    if (page_bytes.len == 0 or page_bytes.len > policy.max_page_bytes or page_bytes.len > MAX_PAGE_BYTES) {
+    return verifyPageAndManifestWithCeiling(allocator, page_bytes, manifest_json, raw_bytes, policy, null);
+}
+
+pub fn verifyPageAndManifestWithCeiling(
+    allocator: std.mem.Allocator,
+    page_bytes: []u8,
+    manifest_json: ?[]const u8,
+    raw_bytes: ?[]const u8,
+    policy: Policy,
+    ceiling_out: ?*ByteCeilingExceeded,
+) SecurityError!VerifiedPage {
+    const eff_max_page = try resolveMaxBlobBytes(policy.max_page_bytes);
+    if (page_bytes.len == 0) return error.SizeLimitExceeded;
+    if (page_bytes.len > eff_max_page) {
+        if (ceiling_out) |ce| {
+            ce.* = .{
+                .kind = .blob,
+                .required_bytes = page_bytes.len,
+                .limit_bytes = eff_max_page,
+                .hard_max_bytes = HARD_MAX_PAGE_BYTES,
+            };
+        }
         return error.SizeLimitExceeded;
     }
 
@@ -581,6 +1155,8 @@ pub fn verifyPageAndManifest(
     if (mjson.len > policy.max_manifest_bytes or mjson.len > MAX_MANIFEST_BYTES) {
         return error.SizeLimitExceeded;
     }
+    out.manifest_sha256 = computeSha256Hex(mjson);
+    if (raw_bytes) |rb| out.raw_sha256 = computeSha256Hex(rb);
 
     if (policy.hmac_key) |key| {
         try verifyManifestHmac(mjson, key);
@@ -742,53 +1318,254 @@ fn ctEqBytes(a: []const u8, b: []const u8) bool {
     return mk.mk_ct_eq(if (a.len == 0) null else a.ptr, if (b.len == 0) null else b.ptr, a.len) != 0;
 }
 
-/// Load a MongrelKV page from an allowlisted directory via canonical `mk_read_confined_bundle`
-/// (single pinned parent `dirfd` with `O_NOFOLLOW | O_DIRECTORY`, eliminating root/directory TOCTOU
-/// between the page, `.manifest.json`, and `.raw` sidecars) and verify under `policy`.
+/// Confine, open (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), and fstat a MongrelKV
+/// page bundle (`page`, optional sibling `.raw`, optional sibling `.manifest.json`) via a single
+/// pinned parent `dirfd`, enforcing `S_ISREG` and blob ceiling WITHOUT reading page bytes.
+pub fn statConfinedBundle(
+    allocator: std.mem.Allocator,
+    req_path: []const u8,
+    policy: Policy,
+    ceiling_out: ?*ByteCeilingExceeded,
+) SecurityError!BundleStatIdentity {
+    if (policy.allowed_dirs.len == 0) return error.DiskLoadingDisabled;
+    try validatePathSyntax(req_path);
+    const max_page_bytes = try resolveMaxBlobBytes(policy.max_page_bytes);
+    const max_manifest_bytes = @min(policy.max_manifest_bytes, MAX_MANIFEST_BYTES);
+
+    var last_err: ?SecurityError = null;
+    for (policy.allowed_dirs) |root| {
+        if (root.len == 0 or std.mem.indexOfScalar(u8, root, 0) != null) continue;
+        var parent = openConfinedParentDirFd(allocator, root, req_path) catch |err| {
+            switch (err) {
+                error.OutOfMemory, error.SizeLimitExceeded => return err,
+                error.PathEscapesAllowlist, error.InvalidPath => {
+                    last_err = err;
+                    continue;
+                },
+                else => {
+                    if (last_err == null) last_err = err;
+                    continue;
+                },
+            }
+        };
+        defer parent.close();
+
+        const leaf = parent.leafSlice();
+        const page_id = (statLeafInDirFd(parent.dir_fd, leaf, max_page_bytes, false, true, ceiling_out) catch |err| {
+            switch (err) {
+                error.OutOfMemory, error.SizeLimitExceeded, error.PathEscapesAllowlist => return err,
+                else => {
+                    if (last_err == null) last_err = err;
+                    continue;
+                },
+            }
+        }) orelse continue;
+
+        if (page_id.size == 0) return error.SizeLimitExceeded;
+
+        var out: BundleStatIdentity = .{ .page = page_id };
+        const stem_len = stemLenOfLeaf(leaf);
+        var sidecar_buf: [300]u8 = undefined;
+
+        if (stem_len + 4 < sidecar_buf.len) {
+            @memcpy(sidecar_buf[0..stem_len], leaf[0..stem_len]);
+            @memcpy(sidecar_buf[stem_len..][0..4], ".raw");
+            if (try statLeafInDirFd(parent.dir_fd, sidecar_buf[0 .. stem_len + 4], max_page_bytes, true, true, ceiling_out)) |rid| {
+                out.has_raw = true;
+                out.raw = rid;
+            }
+        }
+
+        const mf_cap = if (max_manifest_bytes == 0) MAX_MANIFEST_BYTES else max_manifest_bytes;
+        if (stem_len + 14 < sidecar_buf.len) {
+            @memcpy(sidecar_buf[0..stem_len], leaf[0..stem_len]);
+            @memcpy(sidecar_buf[stem_len..][0..14], ".manifest.json");
+            if (try statLeafInDirFd(parent.dir_fd, sidecar_buf[0 .. stem_len + 14], mf_cap, true, false, null)) |mid| {
+                out.has_manifest = true;
+                out.manifest = mid;
+            }
+        }
+        if (!out.has_manifest and stem_len != leaf.len and leaf.len + 14 < sidecar_buf.len) {
+            @memcpy(sidecar_buf[0..leaf.len], leaf);
+            @memcpy(sidecar_buf[leaf.len..][0..14], ".manifest.json");
+            if (try statLeafInDirFd(parent.dir_fd, sidecar_buf[0 .. leaf.len + 14], mf_cap, true, false, null)) |mid| {
+                out.has_manifest = true;
+                out.manifest = mid;
+            }
+        }
+
+        return out;
+    }
+    return last_err orelse error.FileReadFailed;
+}
+
+/// Read a confined bundle (`page`, optional `.manifest.json`, optional `.raw`) via a single pinned `dirfd`
+/// with pre/post `fstat(fd)` stability checks and compute SHA-256 + IEEE CRC32 once before manifest verification.
+pub fn readConfinedBundleRaw(
+    allocator: std.mem.Allocator,
+    req_path: []const u8,
+    policy: Policy,
+    ceiling_out: ?*ByteCeilingExceeded,
+) SecurityError!ConfinedBundleRaw {
+    if (policy.allowed_dirs.len == 0) return error.DiskLoadingDisabled;
+    try validatePathSyntax(req_path);
+    const max_page_bytes = try resolveMaxBlobBytes(policy.max_page_bytes);
+    const max_manifest_bytes = @min(policy.max_manifest_bytes, MAX_MANIFEST_BYTES);
+
+    var last_err: ?SecurityError = null;
+    for (policy.allowed_dirs) |root| {
+        if (root.len == 0 or std.mem.indexOfScalar(u8, root, 0) != null) continue;
+        var parent = openConfinedParentDirFd(allocator, root, req_path) catch |err| {
+            switch (err) {
+                error.OutOfMemory, error.SizeLimitExceeded => return err,
+                error.PathEscapesAllowlist, error.InvalidPath => {
+                    last_err = err;
+                    continue;
+                },
+                else => {
+                    if (last_err == null) last_err = err;
+                    continue;
+                },
+            }
+        };
+        defer parent.close();
+
+        const leaf = parent.leafSlice();
+        const page_res = (readLeafInDirFdWithId(allocator, parent.dir_fd, leaf, max_page_bytes, false, true, ceiling_out) catch |err| {
+            switch (err) {
+                error.OutOfMemory, error.SizeLimitExceeded, error.PathEscapesAllowlist => return err,
+                else => {
+                    if (last_err == null) last_err = err;
+                    continue;
+                },
+            }
+        }) orelse continue;
+
+        var page_bytes = page_res.bytes;
+        errdefer if (page_bytes.len > 0) allocator.free(page_bytes);
+        if (page_bytes.len == 0) return error.SizeLimitExceeded;
+        if (page_bytes.len > max_page_bytes) {
+            if (ceiling_out) |ce| {
+                ce.* = .{
+                    .kind = .blob,
+                    .required_bytes = page_bytes.len,
+                    .limit_bytes = max_page_bytes,
+                    .hard_max_bytes = HARD_MAX_PAGE_BYTES,
+                };
+            }
+            return error.SizeLimitExceeded;
+        }
+
+        var all_stable = page_res.stable_id != null;
+        var bundle_id: BundleStatIdentity = .{
+            .page = page_res.stable_id orelse .{},
+        };
+
+        const stem_len = stemLenOfLeaf(leaf);
+        var sidecar_buf: [300]u8 = undefined;
+
+        var raw_copy: ?[]u8 = null;
+        errdefer if (raw_copy) |r| allocator.free(r);
+        var raw_sha: ?[64]u8 = null;
+        if (stem_len + 4 < sidecar_buf.len) {
+            @memcpy(sidecar_buf[0..stem_len], leaf[0..stem_len]);
+            @memcpy(sidecar_buf[stem_len..][0..4], ".raw");
+            if (try readLeafInDirFdWithId(allocator, parent.dir_fd, sidecar_buf[0 .. stem_len + 4], max_page_bytes, true, true, ceiling_out)) |rres| {
+                raw_copy = rres.bytes;
+                raw_sha = computeSha256Hex(rres.bytes);
+                if (rres.stable_id) |rid| {
+                    bundle_id.has_raw = true;
+                    bundle_id.raw = rid;
+                } else {
+                    all_stable = false;
+                }
+            }
+        }
+
+        const mf_cap = if (max_manifest_bytes == 0) MAX_MANIFEST_BYTES else max_manifest_bytes;
+        var manifest_copy: ?[]u8 = null;
+        errdefer if (manifest_copy) |m| allocator.free(m);
+        var manifest_sha: ?[64]u8 = null;
+        if (stem_len + 14 < sidecar_buf.len) {
+            @memcpy(sidecar_buf[0..stem_len], leaf[0..stem_len]);
+            @memcpy(sidecar_buf[stem_len..][0..14], ".manifest.json");
+            if (try readLeafInDirFdWithId(allocator, parent.dir_fd, sidecar_buf[0 .. stem_len + 14], mf_cap, true, false, null)) |mres| {
+                manifest_copy = mres.bytes;
+                manifest_sha = computeSha256Hex(mres.bytes);
+                if (mres.stable_id) |mid| {
+                    bundle_id.has_manifest = true;
+                    bundle_id.manifest = mid;
+                } else {
+                    all_stable = false;
+                }
+            }
+        }
+        if (manifest_copy == null and stem_len != leaf.len and leaf.len + 14 < sidecar_buf.len) {
+            @memcpy(sidecar_buf[0..leaf.len], leaf);
+            @memcpy(sidecar_buf[leaf.len..][0..14], ".manifest.json");
+            if (try readLeafInDirFdWithId(allocator, parent.dir_fd, sidecar_buf[0 .. leaf.len + 14], mf_cap, true, false, null)) |mres| {
+                manifest_copy = mres.bytes;
+                manifest_sha = computeSha256Hex(mres.bytes);
+                if (mres.stable_id) |mid| {
+                    bundle_id.has_manifest = true;
+                    bundle_id.manifest = mid;
+                } else {
+                    all_stable = false;
+                }
+            }
+        }
+
+        const out_page = page_bytes;
+        page_bytes = &.{};
+        return .{
+            .page_bytes = out_page,
+            .page_crc32 = computeCrc32(out_page),
+            .page_sha256 = computeSha256Hex(out_page),
+            .manifest_json = manifest_copy,
+            .manifest_sha256 = manifest_sha,
+            .raw_bytes = raw_copy,
+            .raw_sha256 = raw_sha,
+            .stable_bundle_id = if (all_stable) bundle_id else null,
+        };
+    }
+    return last_err orelse error.FileReadFailed;
+}
+
+/// Load a MongrelKV page from an allowlisted directory via a single pinned parent `dirfd`
+/// with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, pre/post `fstat` stability tracking, and
+/// fail-closed verification under `policy`.
 pub fn loadConfinedPage(
     allocator: std.mem.Allocator,
     req_path: []const u8,
     policy: Policy,
 ) SecurityError!VerifiedPage {
-    if (policy.allowed_dirs.len == 0) return error.DiskLoadingDisabled;
-    try validatePathSyntax(req_path);
-    const max_bytes = @min(policy.max_page_bytes, MAX_PAGE_BYTES);
-    if (max_bytes == 0) return error.SizeLimitExceeded;
+    return loadConfinedPageWithCeiling(allocator, req_path, policy, null);
+}
 
-    const req_z = allocator.dupeSentinel(u8, req_path, 0) catch return error.OutOfMemory;
-    defer allocator.free(req_z);
-
-    var saw_security = false;
-    var saw_size_limit = false;
-    for (policy.allowed_dirs) |dir| {
-        if (dir.len == 0) continue;
-        if (std.mem.indexOfScalar(u8, dir, 0) != null) continue;
-        const dir_z = allocator.dupeSentinel(u8, dir, 0) catch return error.OutOfMemory;
-        defer allocator.free(dir_z);
-
-        var bundle: mk.mk_confined_bundle_t = std.mem.zeroes(mk.mk_confined_bundle_t);
-        const st = mk.mk_read_confined_bundle(dir_z.ptr, req_z.ptr, max_bytes, &bundle);
-        if (st == mk.MK_OK) {
-            defer mk.mk_confined_bundle_free(&bundle);
-            const page_copy = allocator.alloc(u8, bundle.page_len) catch return error.OutOfMemory;
-            errdefer allocator.free(page_copy);
-            if (bundle.page_len > 0) @memcpy(page_copy, bundle.page_bytes[0..bundle.page_len]);
-            const manifest_slice: ?[]const u8 = if (bundle.has_manifest != 0 and bundle.manifest_json != null)
-                bundle.manifest_json[0..bundle.manifest_len]
-            else
-                null;
-            const raw_slice: ?[]const u8 = if (bundle.has_raw != 0)
-                (if (bundle.raw_bytes != null) bundle.raw_bytes[0..bundle.raw_len] else &.{})
-            else
-                null;
-            return verifyPageAndManifest(allocator, page_copy, manifest_slice, raw_slice, policy);
-        }
-        if (st == mk.MK_ERR_SIZE_LIMIT) saw_size_limit = true;
-        if (st == mk.MK_ERR_SECURITY) saw_security = true;
+pub fn loadConfinedPageWithCeiling(
+    allocator: std.mem.Allocator,
+    req_path: []const u8,
+    policy: Policy,
+    ceiling_out: ?*ByteCeilingExceeded,
+) SecurityError!VerifiedPage {
+    const raw = try readConfinedBundleRaw(allocator, req_path, policy, ceiling_out);
+    var page_owned = true;
+    defer {
+        if (page_owned and raw.page_bytes.len > 0) allocator.free(raw.page_bytes);
+        if (raw.manifest_json) |m| allocator.free(m);
+        if (raw.raw_bytes) |r| allocator.free(r);
     }
-    if (saw_size_limit) return error.SizeLimitExceeded;
-    if (saw_security) return error.PathEscapesAllowlist;
-    return error.FileReadFailed;
+    var verified = try verifyPageAndManifestWithCeiling(
+        allocator,
+        raw.page_bytes,
+        raw.manifest_json,
+        raw.raw_bytes,
+        policy,
+        ceiling_out,
+    );
+    page_owned = false;
+    verified.stable_bundle_id = raw.stable_bundle_id;
+    return verified;
 }
 
 /// Decode and verify an opt-in inline base64 page payload (`allow_inline_pages == true` required).
@@ -801,7 +1578,21 @@ pub fn loadInlinePageBase64(
     raw_bytes: ?[]const u8,
     policy: Policy,
 ) SecurityError!VerifiedPage {
+    return loadInlinePageBase64WithCeiling(allocator, b64, manifest_json, raw_bytes, policy, null);
+}
+
+pub fn loadInlinePageBase64WithCeiling(
+    allocator: std.mem.Allocator,
+    b64: []const u8,
+    manifest_json: ?[]const u8,
+    raw_bytes: ?[]const u8,
+    policy: Policy,
+    ceiling_out: ?*ByteCeilingExceeded,
+) SecurityError!VerifiedPage {
     if (!policy.allow_inline_pages) return error.InlineLoadingDisabled;
+    const eff_max_page = try resolveMaxBlobBytes(policy.max_page_bytes);
+    const eff_max_inline = try resolveMaxBlobBytes(policy.max_inline_bytes);
+    const max_blob = @min(eff_max_page, eff_max_inline);
     if (manifest_json) |mjson| {
         if (mjson.len > policy.max_manifest_bytes or mjson.len > MAX_MANIFEST_BYTES) {
             return error.SizeLimitExceeded;
@@ -809,13 +1600,37 @@ pub fn loadInlinePageBase64(
         if (policy.hmac_key == null) return error.UnsignedClientManifest;
     }
     const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidBase64;
-    if (dec_len == 0 or dec_len > policy.max_inline_bytes or dec_len > policy.max_page_bytes or dec_len > MAX_PAGE_BYTES) {
+    if (dec_len == 0) return error.SizeLimitExceeded;
+    if (dec_len > max_blob) {
+        if (ceiling_out) |ce| {
+            const exceeds_inline = dec_len > eff_max_inline;
+            const exceeds_page = dec_len > eff_max_page;
+            const inline_explicit = policy.max_inline_bytes != null;
+            const page_explicit = policy.max_page_bytes != null;
+            const source: BlobCeilingSource = if (exceeds_inline and exceeds_page) blk: {
+                if (inline_explicit and page_explicit) break :blk .inline_explicit_and_page_explicit_limits;
+                if (inline_explicit) break :blk .inline_explicit_and_page_env_limits;
+                if (page_explicit) break :blk .inline_env_and_page_explicit_limits;
+                break :blk .inline_env_and_page_env_limits;
+            } else if (exceeds_inline) blk: {
+                break :blk if (inline_explicit) .inline_explicit_limit else .inline_env_limit;
+            } else blk: {
+                break :blk if (page_explicit) .page_explicit_limit else .page_limit;
+            };
+            ce.* = .{
+                .kind = .blob,
+                .required_bytes = dec_len,
+                .limit_bytes = max_blob,
+                .hard_max_bytes = HARD_MAX_PAGE_BYTES,
+                .blob_source = source,
+            };
+        }
         return error.SizeLimitExceeded;
     }
     const bytes = allocator.alloc(u8, dec_len) catch return error.OutOfMemory;
     errdefer allocator.free(bytes);
     std.base64.standard.Decoder.decode(bytes, b64) catch return error.InvalidBase64;
-    return verifyPageAndManifest(allocator, bytes, manifest_json, raw_bytes, policy);
+    return verifyPageAndManifestWithCeiling(allocator, bytes, manifest_json, raw_bytes, policy, ceiling_out);
 }
 
 fn stripExtension(path: []const u8) []const u8 {

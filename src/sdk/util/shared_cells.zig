@@ -45,6 +45,8 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "mlx_wired_line", "mlx/ffi.zig" },
     .{ "model_cli", "sdk/config/model.zig" },
     .{ "moe_rows_stats", "sdk/blocks/moe/gather_qmv_rows.zig" },
+    .{ "mongrelkv_admission_cache", "sdk/mongrelkv_shared.zig" },
+    .{ "mongrelkv_hydrated_registry", "sdk/mongrelkv_shared.zig" },
     .{ "nax_attention_cli", "sdk/blocks/attention/nax_attention.zig" },
     .{ "os_reserve_override", "sdk/util/system.zig" },
     .{ "outside_plugins", "host/plugins/loader.zig" },

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const env_vars = @import("../../env.zig");
 const mk = @import("mongrelkv_c");
 const mongrelkv = @import("root.zig");
 const security = mongrelkv.security;
@@ -10,8 +11,7 @@ const page_mod = mongrelkv.page;
 
 fn findConformanceDir(allocator: std.mem.Allocator) !?[]u8 {
     // Allow explicit override via env var without hardcoding any machine-specific path.
-    if (std.c.getenv("MONGRELKV_CONFORMANCE_DIR")) |p| {
-        const s = std.mem.span(p);
+    if (env_vars.span(.MONGRELKV_CONFORMANCE_DIR)) |s| {
         if (s.len > 0) return try allocator.dupe(u8, s);
     }
     // Portable relative sibling layout (`../mongrelkv/conformance`).
@@ -2109,8 +2109,1203 @@ test "mongrelkv v1.2.0: FWHT layer_quant_id 4/5 bit-exact staging (with & withou
         .crc32 = security.computeCrc32(cap_blob),
         .sha256_hex = security.computeSha256Hex(cap_blob),
     };
-    try testing.expectError(error.DecodeFailed, page_mod.stageVerifiedPage(a, &cap_vp, &geo, .{
+    var cap_ceiling: security.ByteCeilingExceeded = .{
+        .kind = .decoded,
+        .required_bytes = 0,
+        .limit_bytes = 0,
+        .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+    };
+    try testing.expectError(error.DecodedSizeLimitExceeded, page_mod.stageVerifiedPage(a, &cap_vp, &geo, .{
         .strict_bolt_geometry = true,
         .max_decoded_bytes = 1024,
+        .ceiling_error = &cap_ceiling,
     }));
+    const expected_full_decoded: u64 = 4 * @as(u64, n_tokens) * @as(u64, n_kv_heads) * @as(u64, head_dim) * 8;
+    try testing.expectEqual(security.ByteCeilingKind.decoded, cap_ceiling.kind);
+    try testing.expectEqual(expected_full_decoded, cap_ceiling.required_bytes);
+    try testing.expectEqual(@as(usize, 1024), cap_ceiling.limit_bytes);
+}
+
+test "mongrelkv ceilings: 4 GiB decoded default, 2 GiB GPU cache default, env overrides, fail-closed invalid env, and exact-minimum hints" {
+    const c_fs = struct {
+        extern "c" fn mkdtemp([*:0]u8) ?[*:0]u8;
+        extern "c" fn unlink([*:0]const u8) c_int;
+        extern "c" fn rmdir([*:0]const u8) c_int;
+    };
+    const orig_blob = env_vars.override(.MONGRELKV_MAX_BLOB_BYTES, null);
+    defer orig_blob.restore();
+    const orig_dec = env_vars.override(.MONGRELKV_MAX_DECODED_BYTES, null);
+    defer orig_dec.restore();
+
+    const a = testing.allocator;
+
+    // 1. Verify defaults: 1 GiB blob, 4 GiB decoded (64-bit), 4 GiB / 16 GiB hard caps, 2 GiB GPU hydrated cache.
+    const one_gib: usize = 1024 * 1024 * 1024;
+    const two_gib: usize = 2 * 1024 * 1024 * 1024;
+    const four_gib: usize = if (@sizeOf(usize) > 4) 4 * 1024 * 1024 * 1024 else one_gib;
+    const sixteen_gib: usize = if (@sizeOf(usize) > 4) 16 * 1024 * 1024 * 1024 else one_gib;
+
+    try testing.expectEqual(one_gib, security.MAX_PAGE_BYTES);
+    try testing.expectEqual(four_gib, security.MAX_DECODED_BYTES);
+    try testing.expectEqual(four_gib, page_mod.DEFAULT_MAX_DECODED_BYTES);
+    try testing.expectEqual(four_gib, security.HARD_MAX_PAGE_BYTES);
+    try testing.expectEqual(sixteen_gib, security.HARD_MAX_DECODED_BYTES);
+    try testing.expectEqual(two_gib, mongrelkv.DEFAULT_GPU_HYDRATED_CACHE_MAX_BYTES);
+    try testing.expectEqual(@as(usize, 16), mongrelkv.DEFAULT_GPU_HYDRATED_CACHE_MAX_ENTRIES);
+    try testing.expectEqual(one_gib, try security.resolveMaxBlobBytes(null));
+    try testing.expectEqual(four_gib, try security.resolveMaxDecodedBytes(null));
+
+    // 2. Valid env overrides (tightening and raising up to hard cap).
+    {
+        const o1 = env_vars.override(.MONGRELKV_MAX_BLOB_BYTES, "268435456");
+        defer o1.restore();
+        try testing.expectEqual(@as(usize, 268435456), try security.resolveMaxBlobBytes(null));
+    }
+    if (@sizeOf(usize) > 4) {
+        const o2 = env_vars.override(.MONGRELKV_MAX_BLOB_BYTES, "2147483648");
+        defer o2.restore();
+        try testing.expectEqual(two_gib, try security.resolveMaxBlobBytes(null));
+        const o3 = env_vars.override(.MONGRELKV_MAX_DECODED_BYTES, "8589934592");
+        defer o3.restore();
+        try testing.expectEqual(@as(usize, 8 * 1024 * 1024 * 1024), try security.resolveMaxDecodedBytes(null));
+    }
+
+    // 3. Fail-closed on invalid env values.
+    const bad_vals = [_][*:0]const u8{ "", "0", "-1", "100MB", " 1024", "+1024", "99999999999999999999" };
+    for (bad_vals) |bad| {
+        {
+            const ob = env_vars.override(.MONGRELKV_MAX_BLOB_BYTES, bad);
+            defer ob.restore();
+            try testing.expectError(error.InvalidByteLimitEnv, security.resolveMaxBlobBytes(null));
+        }
+        {
+            const od = env_vars.override(.MONGRELKV_MAX_DECODED_BYTES, bad);
+            defer od.restore();
+            try testing.expectError(error.InvalidByteLimitEnv, security.resolveMaxDecodedBytes(null));
+        }
+    }
+
+    // 4. Hard-maximum hint formatting.
+    {
+        const over_hard: security.ByteCeilingExceeded = .{
+            .kind = .decoded,
+            .required_bytes = @as(u64, security.HARD_MAX_DECODED_BYTES) + 1,
+            .limit_bytes = security.MAX_DECODED_BYTES,
+            .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+        };
+        var msg_buf: [384]u8 = undefined;
+        const msg = over_hard.formatMessage(&msg_buf);
+        try testing.expect(std.mem.indexOf(u8, msg, "exceeds hard maximum") != null);
+    }
+
+    // 5. Build a 4-layer MKKV v2 page and verify exact-minimum decoded & blob ceiling hints end-to-end.
+    var lspecs = [_]mongrelkv.LayerSpec{
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+    };
+    const geo: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .num_hidden_layers = 4,
+        .max_context = 512,
+        .n_kv_heads = 2,
+        .head_dim = 64,
+        .layers = &lspecs,
+    };
+    const n_tokens: u32 = 4;
+    const elems: usize = @as(usize, n_tokens) * 2 * 64;
+    const kbuf = try a.alloc(f32, elems);
+    defer a.free(kbuf);
+    const vbuf = try a.alloc(f32, elems);
+    defer a.free(vbuf);
+    @memset(kbuf, 0.25);
+    @memset(vbuf, -0.25);
+
+    var inputs: [4]mk.mk_mkkv_layer_input_t = undefined;
+    for (0..4) |li| {
+        inputs[li] = .{
+            .layer_id = @intCast(li),
+            .head_dim = 64,
+            .is_global = 1,
+            .quant = mk.MK_MKKV_QUANT_BF16,
+            .k_f32 = kbuf.ptr,
+            .v_f32 = vbuf.ptr,
+        };
+    }
+    var enc_ptr: ?[*]u8 = null;
+    var enc_len: usize = 0;
+    try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_encode_v2(mk.MK_SCOPE_GENERIC_GLOBAL, n_tokens, 2, &inputs, inputs.len, 0, &enc_ptr, &enc_len));
+    defer mk.mk_free(enc_ptr);
+    const wire = enc_ptr.?[0..enc_len];
+    const exact_decoded: u64 = 4 * @as(u64, n_tokens) * 2 * 64 * 8;
+    const exact_blob: u64 = wire.len;
+
+    var tmpl = "/tmp/mlxs-mk-ceil-XXXXXX".*;
+    const tmp_dir = std.mem.span(c_fs.mkdtemp(&tmpl) orelse return error.TempDirectoryFailed);
+    defer _ = c_fs.rmdir(tmp_dir);
+    const page_path = try std.fmt.allocPrintSentinel(a, "{s}/page.mkkv", .{tmp_dir}, 0);
+    defer a.free(page_path);
+    defer _ = c_fs.unlink(page_path);
+    {
+        const fd = std.c.open(page_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        try testing.expectEqual(@as(isize, @intCast(wire.len)), std.c.write(fd, wire.ptr, wire.len));
+    }
+
+    const allowed = [_][]const u8{tmp_dir};
+    var lcfg: mongrelkv.LaunchConfig = .{
+        .arena = .init(a),
+        .allowed_dirs = &allowed,
+    };
+    defer lcfg.deinit();
+    const req_parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"page.mkkv\"}", .{});
+    defer req_parsed.deinit();
+
+    // 5a. MONGRELKV_MAX_DECODED_BYTES = exact_decoded - 1 -> fails with exact full-page minimum hint.
+    const dec_minus1_z = try std.fmt.allocPrintSentinel(a, "{d}", .{exact_decoded - 1}, 0);
+    defer a.free(dec_minus1_z);
+    {
+        const o_dm1 = env_vars.override(.MONGRELKV_MAX_DECODED_BYTES, dec_minus1_z.ptr);
+        defer o_dm1.restore();
+        var prep: ?*mongrelkv.PreparedRequest = null;
+        const rej = mongrelkv.request.prepareForRequestWithEndpoint(a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, &prep) orelse return error.TestUnexpectedResult;
+        try testing.expect(prep == null);
+        try testing.expect(rej.ceiling != null);
+        try testing.expectEqual(security.ByteCeilingKind.decoded, rej.ceiling.?.kind);
+        try testing.expectEqual(exact_decoded, rej.ceiling.?.required_bytes);
+        var exp_hint_buf: [128]u8 = undefined;
+        const exp_hint = try std.fmt.bufPrint(&exp_hint_buf, "set MONGRELKV_MAX_DECODED_BYTES to at least {d}", .{exact_decoded});
+        try testing.expect(std.mem.indexOf(u8, rej.message(), exp_hint) != null);
+    }
+    // Setting MONGRELKV_MAX_DECODED_BYTES to exact_decoded succeeds.
+    const dec_exact_z = try std.fmt.allocPrintSentinel(a, "{d}", .{exact_decoded}, 0);
+    defer a.free(dec_exact_z);
+    {
+        const o_de = env_vars.override(.MONGRELKV_MAX_DECODED_BYTES, dec_exact_z.ptr);
+        defer o_de.restore();
+        var prep: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithEndpoint(a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, &prep) == null);
+        defer prep.?.deinit();
+    }
+
+    // 5b. MONGRELKV_MAX_BLOB_BYTES = exact_blob - 1 -> fails with exact blob minimum hint.
+    const blob_minus1_z = try std.fmt.allocPrintSentinel(a, "{d}", .{exact_blob - 1}, 0);
+    defer a.free(blob_minus1_z);
+    {
+        const o_bm1 = env_vars.override(.MONGRELKV_MAX_BLOB_BYTES, blob_minus1_z.ptr);
+        defer o_bm1.restore();
+        var prep: ?*mongrelkv.PreparedRequest = null;
+        const rej = mongrelkv.request.prepareForRequestWithEndpoint(a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, &prep) orelse return error.TestUnexpectedResult;
+        try testing.expect(prep == null);
+        try testing.expect(rej.ceiling != null);
+        try testing.expectEqual(security.ByteCeilingKind.blob, rej.ceiling.?.kind);
+        try testing.expectEqual(exact_blob, rej.ceiling.?.required_bytes);
+        var exp_hint_buf: [128]u8 = undefined;
+        const exp_hint = try std.fmt.bufPrint(&exp_hint_buf, "set MONGRELKV_MAX_BLOB_BYTES to at least {d}", .{exact_blob});
+        try testing.expect(std.mem.indexOf(u8, rej.message(), exp_hint) != null);
+    }
+    // Setting MONGRELKV_MAX_BLOB_BYTES to exact_blob succeeds.
+    const blob_exact_z = try std.fmt.allocPrintSentinel(a, "{d}", .{exact_blob}, 0);
+    defer a.free(blob_exact_z);
+    {
+        const o_be = env_vars.override(.MONGRELKV_MAX_BLOB_BYTES, blob_exact_z.ptr);
+        defer o_be.restore();
+        var prep: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithEndpoint(a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, &prep) == null);
+        defer prep.?.deinit();
+    }
+
+    // 5c. Invalid env fails closed in prepareForRequestWithEndpoint.
+    {
+        const o_bad = env_vars.override(.MONGRELKV_MAX_BLOB_BYTES, "not_a_number");
+        defer o_bad.restore();
+        var prep: ?*mongrelkv.PreparedRequest = null;
+        const rej = mongrelkv.request.prepareForRequestWithEndpoint(a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, &prep) orelse return error.TestUnexpectedResult;
+        try testing.expect(prep == null);
+        try testing.expect(std.mem.indexOf(u8, rej.message(), "MONGRELKV_MAX_BLOB_BYTES") != null);
+    }
+
+    // 5d. Explicit MKKV max_blob_bytes / max_decoded_bytes override env BOTH upward AND downward.
+    {
+        const vp: security.VerifiedPage = .{
+            .bytes = @constCast(wire),
+            .crc32 = security.computeCrc32(wire),
+            .sha256_hex = security.computeSha256Hex(wire),
+        };
+        const o_low_b = env_vars.override(.MONGRELKV_MAX_BLOB_BYTES, blob_minus1_z.ptr);
+        defer o_low_b.restore();
+        const o_low_d = env_vars.override(.MONGRELKV_MAX_DECODED_BYTES, dec_minus1_z.ptr);
+        defer o_low_d.restore();
+        // Without explicit override, env rejects.
+        try testing.expectError(error.BlobSizeLimitExceeded, page_mod.stageVerifiedPage(a, &vp, &geo, .{}));
+        // With explicit higher limits, overrides env upward cleanly!
+        var up = try page_mod.stageVerifiedPage(a, &vp, &geo, .{
+            .max_blob_bytes = @intCast(exact_blob),
+            .max_decoded_bytes = @intCast(exact_decoded),
+        });
+        defer up.deinit();
+        // Explicit lower decoded limit overrides higher env downward with exact ceiling.
+        var ce: security.ByteCeilingExceeded = .{
+            .kind = .decoded,
+            .required_bytes = 0,
+            .limit_bytes = 0,
+            .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+        };
+        try testing.expectError(error.DecodedSizeLimitExceeded, page_mod.stageVerifiedPage(a, &vp, &geo, .{
+            .max_blob_bytes = @intCast(exact_blob),
+            .max_decoded_bytes = @intCast(exact_decoded - 1),
+            .ceiling_error = &ce,
+        }));
+        try testing.expectEqual(exact_decoded, ce.required_bytes);
+    }
+
+    // 5f. Inline blob ceiling hints accurately identify max_inline_bytes when it is the limiting bound.
+    {
+        const b64_len = std.base64.standard.Encoder.calcSize(wire.len);
+        const b64_buf = try a.alloc(u8, b64_len);
+        defer a.free(b64_buf);
+        const b64 = std.base64.standard.Encoder.encode(b64_buf, wire);
+
+        // Case 1: explicit max_inline_bytes < wire.len <= eff_max_page -> recommends max_inline_bytes only.
+        var ce_inline: security.ByteCeilingExceeded = .{
+            .kind = .blob,
+            .required_bytes = 0,
+            .limit_bytes = 0,
+            .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+        };
+        try testing.expectError(error.SizeLimitExceeded, security.loadInlinePageBase64WithCeiling(a, b64, null, null, .{
+            .allow_inline_pages = true,
+            .max_inline_bytes = wire.len - 1,
+        }, &ce_inline));
+        try testing.expectEqual(security.BlobCeilingSource.inline_explicit_limit, ce_inline.blob_source);
+        try testing.expectEqual(@as(u64, wire.len), ce_inline.required_bytes);
+        var msg_buf: [384]u8 = undefined;
+        const msg = ce_inline.formatMessage(&msg_buf);
+        var exp_inline_buf: [96]u8 = undefined;
+        const exp_inline = try std.fmt.bufPrint(&exp_inline_buf, "pass max_inline_bytes={d} to override", .{wire.len});
+        try testing.expect(std.mem.indexOf(u8, msg, exp_inline) != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "MONGRELKV_MAX_BLOB_BYTES") == null);
+
+        // Following the hint (passing max_inline_bytes=wire.len) succeeds!
+        var ok_inline = try security.loadInlinePageBase64WithCeiling(a, b64, null, null, .{
+            .allow_inline_pages = true,
+            .max_inline_bytes = wire.len,
+        }, null);
+        defer ok_inline.deinit(a);
+
+        // Case 2: explicit max_inline_bytes + env MONGRELKV_MAX_BLOB_BYTES both below wire.len.
+        const o_low_b = env_vars.override(.MONGRELKV_MAX_BLOB_BYTES, blob_minus1_z.ptr);
+        defer o_low_b.restore();
+        var ce_both: security.ByteCeilingExceeded = .{
+            .kind = .blob,
+            .required_bytes = 0,
+            .limit_bytes = 0,
+            .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+        };
+        try testing.expectError(error.SizeLimitExceeded, security.loadInlinePageBase64WithCeiling(a, b64, null, null, .{
+            .allow_inline_pages = true,
+            .max_inline_bytes = wire.len - 2,
+        }, &ce_both));
+        try testing.expectEqual(security.BlobCeilingSource.inline_explicit_and_page_env_limits, ce_both.blob_source);
+        const msg_both = ce_both.formatMessage(&msg_buf);
+        var exp_both_buf: [224]u8 = undefined;
+        const exp_both = try std.fmt.bufPrint(&exp_both_buf, "pass max_inline_bytes={d} and either set MONGRELKV_MAX_BLOB_BYTES to at least {d}", .{ wire.len, wire.len });
+        try testing.expect(std.mem.indexOf(u8, msg_both, exp_both) != null);
+
+        // Case 3: env-derived inline + explicit max_page_bytes both below wire.len -> MUST require raising max_page_bytes (never env-only!).
+        var ce_env_inline_exp_page: security.ByteCeilingExceeded = .{
+            .kind = .blob,
+            .required_bytes = 0,
+            .limit_bytes = 0,
+            .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+        };
+        try testing.expectError(error.SizeLimitExceeded, security.loadInlinePageBase64WithCeiling(a, b64, null, null, .{
+            .allow_inline_pages = true,
+            .max_page_bytes = wire.len - 1,
+        }, &ce_env_inline_exp_page));
+        try testing.expectEqual(security.BlobCeilingSource.inline_env_and_page_explicit_limits, ce_env_inline_exp_page.blob_source);
+        const msg_ei_ep = ce_env_inline_exp_page.formatMessage(&msg_buf);
+        const exp_ei_ep = try std.fmt.bufPrint(&exp_both_buf, "pass max_page_bytes={d} and either set MONGRELKV_MAX_BLOB_BYTES to at least {d}", .{ wire.len, wire.len });
+        try testing.expect(std.mem.indexOf(u8, msg_ei_ep, exp_ei_ep) != null);
+
+        // Case 4: BOTH explicit max_inline_bytes AND explicit max_page_bytes below wire.len -> requires BOTH explicit knobs (no env mention).
+        var ce_exp_both: security.ByteCeilingExceeded = .{
+            .kind = .blob,
+            .required_bytes = 0,
+            .limit_bytes = 0,
+            .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+        };
+        try testing.expectError(error.SizeLimitExceeded, security.loadInlinePageBase64WithCeiling(a, b64, null, null, .{
+            .allow_inline_pages = true,
+            .max_inline_bytes = wire.len - 1,
+            .max_page_bytes = wire.len - 1,
+        }, &ce_exp_both));
+        try testing.expectEqual(security.BlobCeilingSource.inline_explicit_and_page_explicit_limits, ce_exp_both.blob_source);
+        const msg_exp_both = ce_exp_both.formatMessage(&msg_buf);
+        const exp_eb = try std.fmt.bufPrint(&exp_both_buf, "pass max_inline_bytes={d} and max_page_bytes={d} to override", .{ wire.len, wire.len });
+        try testing.expect(std.mem.indexOf(u8, msg_exp_both, exp_eb) != null);
+        try testing.expect(std.mem.indexOf(u8, msg_exp_both, "MONGRELKV_MAX_BLOB_BYTES") == null);
+
+        // Case 5: both max_inline_bytes and max_page_bytes null with env < wire.len -> env OR both explicit knobs.
+        var ce_env_both: security.ByteCeilingExceeded = .{
+            .kind = .blob,
+            .required_bytes = 0,
+            .limit_bytes = 0,
+            .hard_max_bytes = security.HARD_MAX_PAGE_BYTES,
+        };
+        try testing.expectError(error.SizeLimitExceeded, security.loadInlinePageBase64WithCeiling(a, b64, null, null, .{
+            .allow_inline_pages = true,
+        }, &ce_env_both));
+        try testing.expectEqual(security.BlobCeilingSource.inline_env_and_page_env_limits, ce_env_both.blob_source);
+        const msg_env_both = ce_env_both.formatMessage(&msg_buf);
+        try testing.expect(std.mem.indexOf(u8, msg_env_both, "max_inline_bytes=") != null);
+        try testing.expect(std.mem.indexOf(u8, msg_env_both, "max_page_bytes=") != null);
+    }
+
+    // 5e. Digest cache keys effective max_decoded_bytes: lowering env after warming digest cache MUST reject.
+    {
+        var dcache: mongrelkv.PageAdmissionCache = .{};
+        defer dcache.clearAll();
+        var p_warm: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&dcache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, null, &p_warm) == null);
+        defer p_warm.?.deinit();
+
+        const o_low = env_vars.override(.MONGRELKV_MAX_DECODED_BYTES, dec_minus1_z.ptr);
+        defer o_low.restore();
+        var p_low: ?*mongrelkv.PreparedRequest = null;
+        const rej = mongrelkv.request.prepareForRequestWithCacheAndProbe(&dcache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, null, &p_low) orelse return error.TestUnexpectedResult;
+        try testing.expect(p_low == null);
+        try testing.expect(rej.ceiling != null);
+        try testing.expectEqual(exact_decoded, rej.ceiling.?.required_bytes);
+    }
+}
+
+test "mongrelkv stat-verified hydrated-first fast path: hit, lease pin, eviction, strict_disk_reverify vs immutable, symlink/FIFO/chmod, sidecar & ctime" {
+    const builtin = @import("builtin");
+    const c_fs = struct {
+        extern "c" fn mkdtemp([*:0]u8) ?[*:0]u8;
+        extern "c" fn unlink([*:0]const u8) c_int;
+        extern "c" fn rmdir([*:0]const u8) c_int;
+        extern "c" fn symlink([*:0]const u8, [*:0]const u8) c_int;
+        extern "c" fn mkfifo([*:0]const u8, std.c.mode_t) c_int;
+        extern "c" fn chmod([*:0]const u8, std.c.mode_t) c_int;
+        extern "c" fn utimensat(c_int, [*:0]const u8, *const [2]std.c.timespec, c_int) c_int;
+        extern "c" fn nanosleep(*const std.c.timespec, ?*std.c.timespec) c_int;
+    };
+    const orig_strict = env_vars.override(.MONGRELKV_STRICT_DISK_REVERIFY, null);
+    defer orig_strict.restore();
+
+    const a = testing.allocator;
+    try testing.expectEqual(@as(usize, 1024), mongrelkv.request.DEFAULT_PATH_META_MAX_ENTRIES);
+
+    var lspecs = [_]mongrelkv.LayerSpec{
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+    };
+    const geo: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .num_hidden_layers = 2,
+        .max_context = 512,
+        .n_kv_heads = 2,
+        .head_dim = 64,
+        .layers = &lspecs,
+    };
+
+    const n_tokens: u32 = 4;
+    const elems: usize = @as(usize, n_tokens) * 2 * 64;
+    const kbuf = try a.alloc(f32, elems);
+    defer a.free(kbuf);
+    const vbuf = try a.alloc(f32, elems);
+    defer a.free(vbuf);
+    for (0..elems) |i| {
+        kbuf[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.0625;
+        vbuf[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 17)) - 8)) * 0.0625;
+    }
+    var inputs = [_]mk.mk_mkkv_layer_input_t{
+        .{ .layer_id = 0, .head_dim = 64, .is_global = 1, .quant = mk.MK_MKKV_QUANT_BF16, .k_f32 = kbuf.ptr, .v_f32 = vbuf.ptr },
+        .{ .layer_id = 1, .head_dim = 64, .is_global = 1, .quant = mk.MK_MKKV_QUANT_BF16, .k_f32 = kbuf.ptr, .v_f32 = vbuf.ptr },
+    };
+    var enc_ptr: ?[*]u8 = null;
+    var enc_len: usize = 0;
+    try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_encode_v2(mk.MK_SCOPE_GENERIC_GLOBAL, n_tokens, 2, &inputs, inputs.len, 0, &enc_ptr, &enc_len));
+    defer mk.mk_free(enc_ptr);
+    const wire = enc_ptr.?[0..enc_len];
+    const good_sha = security.computeSha256Hex(wire);
+    const good_crc = security.computeCrc32(wire);
+
+    var tmpl = "/tmp/mlxs-mk-stat-XXXXXX".*;
+    const tmp_dir = std.mem.span(c_fs.mkdtemp(&tmpl) orelse return error.TempDirectoryFailed);
+    defer _ = c_fs.rmdir(tmp_dir);
+
+    const page_path = try std.fmt.allocPrintSentinel(a, "{s}/page.mkkv", .{tmp_dir}, 0);
+    defer a.free(page_path);
+    defer _ = c_fs.unlink(page_path);
+    {
+        const fd = std.c.open(page_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        try testing.expectEqual(@as(isize, @intCast(wire.len)), std.c.write(fd, wire.ptr, wire.len));
+    }
+
+    var req_cache: mongrelkv.PageAdmissionCache = .{};
+    defer req_cache.clearAll();
+    var registry: mongrelkv.HydratedResidencyRegistry = .{};
+
+    const allowed = [_][]const u8{tmp_dir};
+    var lcfg: mongrelkv.LaunchConfig = .{
+        .arena = .init(a),
+        .allowed_dirs = &allowed,
+        .immutable_page_cache = false,
+        .strict_disk_reverify = false,
+    };
+    defer lcfg.deinit();
+
+    const ProbeCtx = struct {
+        reg: *mongrelkv.HydratedResidencyRegistry,
+        model_ptr: usize,
+
+        fn makeKey(self: *const @This(), target: *const mongrelkv.HydratedProbeTarget) mongrelkv.HydratedResidencyKey {
+            return .{
+                .model_ptr = self.model_ptr,
+                .isolation_salt = target.isolation_salt,
+                .page_sha256 = target.page_sha256,
+                .page_crc32 = target.page_crc32,
+                .pos_offset = target.pos_offset,
+                .captured_token_origin = target.captured_token_origin,
+                .kv_dtype_id = 12,
+                .ssm_dtype_id = 10,
+            };
+        }
+
+        fn isResident(raw: *const anyopaque, target: *const mongrelkv.HydratedProbeTarget) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const key = self.makeKey(target);
+            return self.reg.contains(&key);
+        }
+
+        fn releaseLease(raw_reg: *anyopaque, key: *const mongrelkv.HydratedResidencyKey, generation: u64) void {
+            const reg: *mongrelkv.HydratedResidencyRegistry = @ptrCast(@alignCast(raw_reg));
+            reg.releasePin(key, generation);
+        }
+
+        fn acquireLease(raw: *const anyopaque, target: *const mongrelkv.HydratedProbeTarget) ?mongrelkv.HydratedResidencyLease {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const key = self.makeKey(target);
+            const gen = self.reg.tryPin(&key) orelse return null;
+            return .{
+                .ctx = self.reg,
+                .release_fn = releaseLease,
+                .key = key,
+                .generation = gen,
+            };
+        }
+    };
+    const probe_ctx: ProbeCtx = .{ .reg = &registry, .model_ptr = 0x1234 };
+    const probe: mongrelkv.HydratedResidencyProbe = .{
+        .ctx = &probe_ctx,
+        .is_resident_fn = ProbeCtx.isResident,
+        .acquire_lease_fn = ProbeCtx.acquireLease,
+    };
+
+    const req_json = try std.fmt.allocPrint(
+        a,
+        "{{\"mongrel_kv_page\":\"page.mkkv\",\"mongrel_kv_tenant_id\":\"tenant-a\",\"mongrel_kv_expected_crc32\":{d},\"mongrel_kv_expected_sha256\":\"{s}\"}}",
+        .{ good_crc, good_sha },
+    );
+    defer a.free(req_json);
+    const req_parsed = try std.json.parseFromSlice(std.json.Value, a, req_json, .{});
+    defer req_parsed.deinit();
+
+    // 1. Cold admission: hydrated miss -> 1 disk read, populates lightweight path_meta_lru.
+    var prep1: ?*mongrelkv.PreparedRequest = null;
+    try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep1) == null);
+    defer prep1.?.deinit();
+    try testing.expect(!prep1.?.stat_path_hit);
+    try testing.expect(!prep1.?.staged.metadata_only);
+    try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().disk_bundle_reads);
+    try testing.expectEqual(@as(usize, 1), req_cache.snapshotStats().path_meta_entries);
+
+    // Record entry resident in HydratedResidencyRegistry -> warm hit skips disk read & SHA-256 completely!
+    const resident_key: mongrelkv.HydratedResidencyKey = .{
+        .model_ptr = 0x1234,
+        .isolation_salt = prep1.?.staged.isolation_salt,
+        .page_sha256 = prep1.?.pinned_sha256,
+        .page_crc32 = prep1.?.pinned_crc32,
+        .pos_offset = prep1.?.staged.pos_offset,
+        .captured_token_origin = prep1.?.staged.captured_token_origin,
+        .kv_dtype_id = 12,
+        .ssm_dtype_id = 10,
+    };
+    registry.record(resident_key);
+
+    var prep2: ?*mongrelkv.PreparedRequest = null;
+    try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep2) == null);
+    try testing.expect(prep2.?.stat_path_hit);
+    try testing.expect(prep2.?.staged.metadata_only);
+    try testing.expectEqual(@as(usize, 2), prep2.?.staged.kv_layers.len);
+    try testing.expectEqual(@as(usize, 0), prep2.?.staged.kv_layers[0].k_bhtd_bf16.len);
+    try testing.expectEqualStrings(&prep1.?.pinned_sha256, &prep2.?.pinned_sha256);
+    try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().disk_bundle_reads);
+    try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().stat_path_hits);
+
+    // Active lease pins the resident entry so LRU eviction cannot drop it while prep2 is in flight!
+    try testing.expect(!registry.tryRemoveIfUnpinned(&resident_key));
+    try testing.expect(registry.contains(&resident_key));
+
+    // CpuReferenceCache fails closed if given a metadata-only StagedHydration.
+    {
+        var cpu = try mongrelkv.CpuReferenceCache.init(a, 2);
+        defer cpu.deinit();
+        try testing.expectError(error.ToctouMismatch, cpu.hydrateSliceAtomic(&prep2.?.staged, &prep2.?.pinned_sha256, prep2.?.pinned_crc32));
+    }
+    // Releasing prep2 releases its lease, allowing subsequent unpinned eviction.
+    prep2.?.deinit();
+    prep2 = null;
+    try testing.expect(registry.tryRemoveIfUnpinned(&resident_key));
+    try testing.expect(!registry.contains(&resident_key));
+    registry.record(resident_key);
+
+    // Stale lease ABA test: invalidating & reinserting the same key assigns a fresh generation,
+    // so releasing an old in-flight lease MUST NOT decrement the newer entry's pin count!
+    {
+        var stale_prep: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &stale_prep) == null);
+        try testing.expect(stale_prep.?.stat_path_hit);
+
+        // Simulate model invalidation + reinsertion of the exact same key, then a new request pins it.
+        registry.invalidateModel(0x1234);
+        registry.record(resident_key);
+        var fresh_prep: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &fresh_prep) == null);
+        try testing.expect(fresh_prep.?.stat_path_hit);
+        try testing.expect(stale_prep.?.staged.residency_lease.?.generation != fresh_prep.?.staged.residency_lease.?.generation);
+
+        // Release the stale lease first: the fresh lease MUST keep resident_key pinned!
+        stale_prep.?.deinit();
+        try testing.expect(!registry.tryRemoveIfUnpinned(&resident_key));
+        try testing.expect(registry.contains(&resident_key));
+
+        // Releasing the fresh lease now unpins resident_key cleanly.
+        fresh_prep.?.deinit();
+        try testing.expect(registry.tryRemoveIfUnpinned(&resident_key));
+        registry.record(resident_key);
+    }
+
+    // A probe without acquire_lease_fn MUST fail closed to the confined full-disk path (never metadata_only).
+    {
+        const unpinned_probe: mongrelkv.HydratedResidencyProbe = .{
+            .ctx = &probe_ctx,
+            .is_resident_fn = ProbeCtx.isResident,
+            .acquire_lease_fn = null,
+        };
+        const reads_before_unpinned = req_cache.snapshotStats().disk_bundle_reads;
+        var prep_unpinned: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, unpinned_probe, &prep_unpinned) == null);
+        defer prep_unpinned.?.deinit();
+        try testing.expect(!prep_unpinned.?.stat_path_hit);
+        try testing.expect(!prep_unpinned.?.staged.metadata_only);
+        try testing.expectEqual(reads_before_unpinned + 1, req_cache.snapshotStats().disk_bundle_reads);
+    }
+
+    // 2. Fail-closed digest-pin mismatch on warm stat-verified hit (ZERO disk read!).
+    {
+        const reads_before_bad = req_cache.snapshotStats().disk_bundle_reads;
+        var bad_sha = good_sha;
+        bad_sha[0] = if (bad_sha[0] == '0') '1' else '0';
+        const bad_json = try std.fmt.allocPrint(a, "{{\"mongrel_kv_page\":\"page.mkkv\",\"mongrel_kv_tenant_id\":\"tenant-a\",\"mongrel_kv_expected_sha256\":\"{s}\"}}", .{bad_sha});
+        defer a.free(bad_json);
+        const bad_parsed = try std.json.parseFromSlice(std.json.Value, a, bad_json, .{});
+        defer bad_parsed.deinit();
+        var prep_bad: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, bad_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_bad) != null);
+        try testing.expect(prep_bad == null);
+        try testing.expectEqual(reads_before_bad, req_cache.snapshotStats().disk_bundle_reads);
+    }
+
+    // 3. Hydrated cache eviction -> evicts unbacked path_meta and falls back to full disk read.
+    {
+        const reads_before_ev = req_cache.snapshotStats().disk_bundle_reads;
+        registry.invalidateModel(0x1234);
+        var prep_ev: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_ev) == null);
+        defer prep_ev.?.deinit();
+        try testing.expect(!prep_ev.?.stat_path_hit);
+        try testing.expect(!prep_ev.?.staged.metadata_only);
+        try testing.expectEqual(reads_before_ev + 1, req_cache.snapshotStats().disk_bundle_reads);
+        registry.record(resident_key);
+    }
+
+    // 4. strict_disk_reverify (config flag and env var) forces full disk re-read even if immutable_page_cache is enabled.
+    {
+        const reads_before_s = req_cache.snapshotStats().disk_bundle_reads;
+        lcfg.strict_disk_reverify = true;
+        lcfg.immutable_page_cache = true;
+        defer {
+            lcfg.strict_disk_reverify = false;
+            lcfg.immutable_page_cache = false;
+        }
+        var prep_s: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_s) == null);
+        defer prep_s.?.deinit();
+        try testing.expect(!prep_s.?.stat_path_hit);
+        try testing.expect(!prep_s.?.immutable_cache_hit);
+        try testing.expectEqual(reads_before_s + 1, req_cache.snapshotStats().disk_bundle_reads);
+    }
+    {
+        const reads_before_e = req_cache.snapshotStats().disk_bundle_reads;
+        lcfg.immutable_page_cache = true;
+        defer lcfg.immutable_page_cache = false;
+        const o_strict = env_vars.override(.MONGRELKV_STRICT_DISK_REVERIFY, "1");
+        defer o_strict.restore();
+        var prep_e: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_e) == null);
+        defer prep_e.?.deinit();
+        try testing.expect(!prep_e.?.stat_path_hit);
+        try testing.expect(!prep_e.?.immutable_cache_hit);
+        try testing.expectEqual(reads_before_e + 1, req_cache.snapshotStats().disk_bundle_reads);
+    }
+
+    // 5. Symlink and FIFO rejection fail closed without touching cache.
+    {
+        const sym_path = try std.fmt.allocPrintSentinel(a, "{s}/page_sym.mkkv", .{tmp_dir}, 0);
+        defer a.free(sym_path);
+        try testing.expectEqual(@as(c_int, 0), c_fs.symlink(page_path.ptr, sym_path.ptr));
+        defer _ = c_fs.unlink(sym_path.ptr);
+        const sym_parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"page_sym.mkkv\",\"mongrel_kv_tenant_id\":\"tenant-a\"}", .{});
+        defer sym_parsed.deinit();
+        var prep_sym: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, sym_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_sym) != null);
+        try testing.expect(prep_sym == null);
+
+        const fifo_path = try std.fmt.allocPrintSentinel(a, "{s}/page_fifo.mkkv", .{tmp_dir}, 0);
+        defer a.free(fifo_path);
+        try testing.expectEqual(@as(c_int, 0), c_fs.mkfifo(fifo_path.ptr, 0o600));
+        defer _ = c_fs.unlink(fifo_path.ptr);
+        const fifo_parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"page_fifo.mkkv\",\"mongrel_kv_tenant_id\":\"tenant-a\"}", .{});
+        defer fifo_parsed.deinit();
+        var prep_fifo: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, fifo_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_fifo) != null);
+        try testing.expect(prep_fifo == null);
+    }
+
+    // 6. Permission revocation (chmod 000) fails closed even on warm path_meta entry (openat EACCES),
+    //    and restoring mode updates ctime, forcing one stale-eviction re-read before returning to warm hits.
+    if (std.c.getuid() != 0) {
+        try testing.expectEqual(@as(c_int, 0), c_fs.chmod(page_path.ptr, 0o000));
+        {
+            defer _ = c_fs.chmod(page_path.ptr, 0o644);
+            var prep_denied: ?*mongrelkv.PreparedRequest = null;
+            try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_denied) != null);
+            try testing.expect(prep_denied == null);
+        }
+        var prep_refresh: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_refresh) == null);
+        defer prep_refresh.?.deinit();
+    }
+
+    // 7. Per-tenant invalidation evicts target tenant only.
+    {
+        const tb_parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"page.mkkv\",\"mongrel_kv_tenant_id\":\"tenant-b\"}", .{});
+        defer tb_parsed.deinit();
+        var prep_b: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, tb_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_b) == null);
+        defer prep_b.?.deinit();
+        const reads_before = req_cache.snapshotStats().disk_bundle_reads;
+        req_cache.invalidatePathMetaForTenant("tenant-b");
+
+        var prep_a2: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_a2) == null);
+        defer prep_a2.?.deinit();
+        try testing.expect(prep_a2.?.stat_path_hit);
+        try testing.expectEqual(reads_before, req_cache.snapshotStats().disk_bundle_reads);
+    }
+
+    // 8. Same-size in-place O_WRONLY overwrite + mtime restore (utimensat) changing ctime
+    //    MUST evict stale path_meta and detect tampered bytes fail-closed!
+    if (builtin.os.tag == .linux) {
+        var st_before: std.os.linux.Statx = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.statx(std.c.AT.FDCWD, page_path.ptr, 0, .{ .INO = true, .SIZE = true, .ATIME = true, .MTIME = true, .CTIME = true }, &st_before));
+        const ts_sleep: std.c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+        _ = c_fs.nanosleep(&ts_sleep, null);
+
+        const tampered = try a.dupe(u8, wire);
+        defer a.free(tampered);
+        tampered[tampered.len - 1] ^= 0x01;
+        const wfd = std.c.open(page_path.ptr, .{ .ACCMODE = .WRONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
+        try testing.expect(wfd >= 0);
+        var written: usize = 0;
+        while (written < tampered.len) {
+            const n = std.c.write(wfd, tampered[written..].ptr, tampered.len - written);
+            try testing.expect(n > 0);
+            written += @intCast(n);
+        }
+        _ = std.c.close(wfd);
+        const restore_times: [2]std.c.timespec = .{
+            .{ .sec = @intCast(st_before.atime.sec), .nsec = @intCast(st_before.atime.nsec) },
+            .{ .sec = @intCast(st_before.mtime.sec), .nsec = @intCast(st_before.mtime.nsec) },
+        };
+        try testing.expectEqual(@as(c_int, 0), c_fs.utimensat(std.c.AT.FDCWD, page_path.ptr, &restore_times, 0));
+
+        const stale_before = req_cache.snapshotStats().stat_path_stale_evictions;
+        const reads_before = req_cache.snapshotStats().disk_bundle_reads;
+        var prep_tamper: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_tamper) != null);
+        try testing.expect(prep_tamper == null);
+        try testing.expect(req_cache.snapshotStats().stat_path_stale_evictions > stale_before);
+        try testing.expect(req_cache.snapshotStats().disk_bundle_reads > reads_before);
+
+        // Restore original bytes and verify sidecar addition triggers stat eviction.
+        {
+            const rfd = std.c.open(page_path.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
+            try testing.expect(rfd >= 0);
+            defer _ = std.c.close(rfd);
+            try testing.expectEqual(@as(isize, @intCast(wire.len)), std.c.write(rfd, wire.ptr, wire.len));
+        }
+        var prep_restored: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_restored) == null);
+        defer prep_restored.?.deinit();
+
+        const mf_path = try std.fmt.allocPrintSentinel(a, "{s}/page.manifest.json", .{tmp_dir}, 0);
+        defer a.free(mf_path);
+        defer _ = c_fs.unlink(mf_path.ptr);
+        {
+            const mfd = std.c.open(mf_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            try testing.expect(mfd >= 0);
+            defer _ = std.c.close(mfd);
+            const bad_mf = "{\"enable_thinking\":true}";
+            try testing.expectEqual(@as(isize, @intCast(bad_mf.len)), std.c.write(mfd, bad_mf.ptr, bad_mf.len));
+        }
+        const stale_mf_before = req_cache.snapshotStats().stat_path_stale_evictions;
+        var prep_mf: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(mongrelkv.request.prepareForRequestWithCacheAndProbe(&req_cache, a, req_parsed.value.object, &lcfg, &geo, null, false, false, false, probe, &prep_mf) != null);
+        try testing.expect(prep_mf == null);
+        try testing.expect(req_cache.snapshotStats().stat_path_stale_evictions > stale_mf_before);
+    }
+}
+
+test "mongrelkv hybrid MHSP/CHSP exact decoded ceilings (including tok_hist) and >1 GiB decoded geometry" {
+    const a = testing.allocator;
+
+    // 1. Synthetic MHSP v2 page: verify exact decoded bytes INCLUDING tok_hist_len * 4.
+    {
+        const n_pos: u32 = 4;
+        const hidden: u32 = 16;
+        const head_dim: u32 = 32;
+        const n_kv_heads: u32 = 2;
+        const idx_hd: u32 = 8;
+        const gdn_nk: u32 = 2;
+        const gdn_nv: u32 = 2;
+        const gdn_dk: u32 = 4;
+        const gdn_dv: u32 = 4;
+        const gdn_dconv: u32 = 4;
+        const ple_conv_k: u32 = 3;
+        const ple_ngram: u32 = 2;
+        const hc: u32 = 2;
+        const vocab: u32 = 128;
+
+        const kv_elems: usize = @as(usize, n_pos) * n_kv_heads * head_dim;
+        const k_bf16 = try a.alloc(u16, kv_elems);
+        defer a.free(k_bf16);
+        const v_bf16 = try a.alloc(u16, kv_elems);
+        defer a.free(v_bf16);
+        @memset(k_bf16, 0x3F80); // 1.0 in bf16
+        @memset(v_bf16, 0x3F00); // 0.5 in bf16
+        const kv_layers = [_]page_mod.StagedKvLayer{.{
+            .layer_id = 0,
+            .is_global = true,
+            .n_kv_heads = n_kv_heads,
+            .n_tokens = n_pos,
+            .head_dim = head_dim,
+            .k_bhtd_bf16 = k_bf16,
+            .v_bhtd_bf16 = v_bf16,
+        }};
+
+        const ring_len: usize = 64 * idx_hd;
+        const pool_stride: u32 = 2;
+        const n_pool: u32 = n_pos / pool_stride;
+        const pool_len: usize = @as(usize, n_pool) * idx_hd;
+        const ring_f32 = try a.alloc(f32, ring_len);
+        defer a.free(ring_f32);
+        const pool_f32 = try a.alloc(f32, pool_len);
+        defer a.free(pool_f32);
+        @memset(ring_f32, 0.25);
+        @memset(pool_f32, 0.5);
+        const qsa_indexers = [_]page_mod.StagedQsaIndexer{.{
+            .layer_id = 0,
+            .idx_hd = idx_hd,
+            .pool_stride = pool_stride,
+            .n_pool = n_pool,
+            .ring_f32 = ring_f32,
+            .pooled_f32 = pool_f32,
+        }};
+
+        const gdn_c: u32 = 2 * gdn_nk * gdn_dk + gdn_nv * gdn_dv;
+        const conv_len: usize = @as(usize, gdn_dconv - 1) * gdn_c;
+        const state_len: usize = @as(usize, gdn_nv) * gdn_dk * gdn_dv;
+        const conv_f32 = try a.alloc(f32, conv_len);
+        defer a.free(conv_f32);
+        const state_f32 = try a.alloc(f32, state_len);
+        defer a.free(state_f32);
+        @memset(conv_f32, 0.125);
+        @memset(state_f32, -0.125);
+        const rec_layers = [_]page_mod.StagedRecurrentLayer{.{
+            .layer_id = 1,
+            .conv_rows = gdn_dconv - 1,
+            .conv_dim = gdn_c,
+            .conv_f32 = conv_f32,
+            .state_d0 = gdn_nv,
+            .state_d1 = gdn_dk,
+            .state_d2 = gdn_dv,
+            .state_f32 = state_f32,
+        }};
+
+        const ple_len: usize = @as(usize, ple_conv_k - 1) * ple_ngram * hc * hidden;
+        const ple_f32 = try a.alloc(f32, ple_len);
+        defer a.free(ple_f32);
+        @memset(ple_f32, 0.25);
+
+        const nextn_len: usize = @as(usize, hc) * hidden;
+        const nextn_f32 = try a.alloc(f32, nextn_len);
+        defer a.free(nextn_f32);
+        @memset(nextn_f32, 0.5);
+
+        const tok_hist = [_]i32{ 1, 2, 3, 4 };
+        var tok_wire: [16]u8 = undefined;
+        for (tok_hist, 0..) |t, i| {
+            std.mem.writeInt(i32, tok_wire[i * 4 ..][0..4], t, .little);
+        }
+        var tok_sha: [32]u8 = undefined;
+        mk.mk_sha256(&tok_wire, tok_wire.len, &tok_sha);
+
+        const hdr: mk.mk_mhsp_header_t = .{
+            .hidden = hidden,
+            .n_layers = 2,
+            .n_qsa = 1,
+            .n_gdn = 1,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .idx_hd = idx_hd,
+            .idx_kpool = pool_stride,
+            .ple_index = 0,
+            .hc = hc,
+            .gdn_nk = gdn_nk,
+            .gdn_nv = gdn_nv,
+            .gdn_dk = gdn_dk,
+            .gdn_dv = gdn_dv,
+            .gdn_dconv = gdn_dconv,
+            .ple_conv_k = ple_conv_k,
+            .ple_ngram = ple_ngram,
+            .vocab = vocab,
+            .kv_type = mk.MK_HYBRID_KV_F16,
+            .has_mtp = 0,
+            .enable_thinking = 0,
+            .reserved = 0,
+        };
+        const mhsp_wire = try page_mod.encodeMhspFromHost(a, .{
+            .meta = .{
+                .n_pos = n_pos,
+                .tmax = 64,
+                .model_fingerprint = @splat(0x11),
+                .tokenizer_fingerprint = @splat(0x22),
+                .adapter_fingerprint = @splat(0x33),
+                .prefix_token_sha256 = tok_sha,
+                .recurrent_quant = .int8_g32,
+                .kv_type = .f16,
+            },
+            .header = hdr,
+            .kv_layers = &kv_layers,
+            .qsa_indexers = &qsa_indexers,
+            .recurrent_layers = &rec_layers,
+            .ple_conv_f32 = ple_f32,
+            .tok_hist = &tok_hist,
+            .last_h_nextn_f32 = nextn_f32,
+        });
+        defer a.free(mhsp_wire);
+
+        // Exact full decoded total MUST include tok_hist (n_pos * 4).
+        const exact_mhsp_decoded: u64 =
+            @as(u64, kv_elems) * 8 +
+            @as(u64, ring_len) * 4 +
+            @as(u64, pool_len) * 4 +
+            @as(u64, conv_len) * 4 +
+            @as(u64, state_len) * 4 +
+            @as(u64, ple_len) * 4 +
+            @as(u64, tok_hist.len) * 4 +
+            @as(u64, nextn_len) * 4;
+        try testing.expectEqual(@as(?u64, exact_mhsp_decoded), page_mod.inspectMhspFullDecodedBytes(mhsp_wire));
+
+        var qwen_layers = [_]mongrelkv.LayerSpec{
+            .{ .kind = .full, .head_dim = head_dim, .n_kv_heads = n_kv_heads },
+            .{ .kind = .gdn },
+        };
+        const qwen_geo: mongrelkv.ModelGeometry = .{
+            .arch = .qwen4_hybrid,
+            .num_hidden_layers = 2,
+            .hidden_size = hidden,
+            .vocab_size = vocab,
+            .max_context = 64,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .gdn_nk = gdn_nk,
+            .gdn_nv = gdn_nv,
+            .gdn_dk = gdn_dk,
+            .gdn_dv = gdn_dv,
+            .gdn_dconv = gdn_dconv,
+            .layers = &qwen_layers,
+        };
+        const vp: security.VerifiedPage = .{
+            .bytes = mhsp_wire,
+            .crc32 = security.computeCrc32(mhsp_wire),
+            .sha256_hex = security.computeSha256Hex(mhsp_wire),
+        };
+        var ce: security.ByteCeilingExceeded = .{
+            .kind = .decoded,
+            .required_bytes = 0,
+            .limit_bytes = 0,
+            .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+        };
+        try testing.expectError(error.DecodedSizeLimitExceeded, page_mod.stageVerifiedPage(a, &vp, &qwen_geo, .{
+            .max_decoded_bytes = @intCast(exact_mhsp_decoded - 1),
+            .ceiling_error = &ce,
+        }));
+        try testing.expectEqual(security.ByteCeilingKind.decoded, ce.kind);
+        try testing.expectEqual(exact_mhsp_decoded, ce.required_bytes);
+
+        var ok_staged = try page_mod.stageVerifiedPage(a, &vp, &qwen_geo, .{
+            .max_decoded_bytes = @intCast(exact_mhsp_decoded),
+        });
+        defer ok_staged.deinit();
+        try testing.expectEqual(page_mod.PageFormat.mhsp, ok_staged.format);
+
+        // 1b. Craft an MHSP header whose decoded size exceeds 1 GiB (~1.5 GiB) and confirm no hidden 1 GiB cap!
+        if (@sizeOf(usize) > 4) {
+            var big_hdr: [152 + 76 + 16]u8 = @splat(0);
+            @memcpy(big_hdr[0..4], "MHSP");
+            std.mem.writeInt(u16, big_hdr[4..6], 2, .little); // v2
+            std.mem.writeInt(u16, big_hdr[6..8], mk.MK_HYBRID_FLAG_RECURRENT_INT8_G32, .little);
+            std.mem.writeInt(u32, big_hdr[8..12], 152 + 76, .little);
+            std.mem.writeInt(u32, big_hdr[12..16], 16, .little);
+            const big_n_pos: u32 = 196608; // 196608 * 4 * 256 * 8 = 1,610,612,736 bytes (~1.5 GiB)
+            std.mem.writeInt(u32, big_hdr[16..20], big_n_pos, .little);
+            std.mem.writeInt(u32, big_hdr[20..24], big_n_pos, .little);
+            const fh = big_hdr[152 .. 152 + 76];
+            std.mem.writeInt(u32, fh[0..4], 16, .little); // hidden
+            std.mem.writeInt(u32, fh[4..8], 1, .little); // n_layers
+            std.mem.writeInt(u32, fh[8..12], 1, .little); // n_qsa
+            std.mem.writeInt(u32, fh[12..16], 0, .little); // n_gdn
+            std.mem.writeInt(u32, fh[16..20], 4, .little); // n_kv_heads
+            std.mem.writeInt(u32, fh[20..24], 256, .little); // head_dim
+            std.mem.writeInt(u32, fh[24..28], 0, .little); // idx_hd
+            std.mem.writeInt(u32, fh[28..32], 0, .little); // idx_kpool
+            std.mem.writeInt(u32, fh[32..36], 0, .little); // ple_index
+            std.mem.writeInt(u32, fh[36..40], 1, .little); // hc
+            std.mem.writeInt(u32, fh[56..60], 1, .little); // gdn_dconv
+            std.mem.writeInt(u32, fh[60..64], 1, .little); // ple_conv_k
+            std.mem.writeInt(u32, fh[68..72], 128, .little); // vocab
+            fh[72] = mk.MK_HYBRID_KV_F16;
+            const row = big_hdr[152 + 76 ..];
+            std.mem.writeInt(u16, row[0..2], 0, .little); // layer_id
+            row[2] = mk.MK_MHSP_LAYER_TYPE_QSA;
+            row[3] = mk.MK_MHSP_PRESENCE_KV;
+            std.mem.writeInt(u32, row[4..8], 1, .little); // pool_stride
+            std.mem.writeInt(u32, row[8..12], big_n_pos, .little); // n_pool
+            const big_req = page_mod.inspectMhspFullDecodedBytes(&big_hdr) orelse return error.TestUnexpectedResult;
+            try testing.expect(big_req > 1024 * 1024 * 1024);
+            try testing.expectEqual(@as(u64, big_n_pos) * 4 * 256 * 8 + @as(u64, big_n_pos) * 4 + 16 * 4, big_req);
+
+            // Also verify > 16 GiB (above HARD_MAX_DECODED_BYTES) still reports the exact full requirement.
+            const huge_n_pos: u32 = 2_621_440; // 2621440 * 4 * 256 * 8 = 21,474,836,480 bytes (20 GiB)
+            std.mem.writeInt(u32, big_hdr[16..20], huge_n_pos, .little);
+            std.mem.writeInt(u32, big_hdr[20..24], huge_n_pos, .little);
+            std.mem.writeInt(u32, row[8..12], huge_n_pos, .little);
+            const huge_req = page_mod.inspectMhspFullDecodedBytes(&big_hdr) orelse return error.TestUnexpectedResult;
+            try testing.expect(huge_req > security.HARD_MAX_DECODED_BYTES);
+            try testing.expectEqual(@as(u64, huge_n_pos) * 4 * 256 * 8 + @as(u64, huge_n_pos) * 4 + 16 * 4, huge_req);
+        }
+    }
+
+    // 2. Synthetic CHSP v2 page: exact-minus-1 fails, exact succeeds, and > 1 GiB header inspection works.
+    {
+        const n_pos: u32 = 4;
+        const hidden: u32 = 16;
+        const n_kv_heads: u32 = 2;
+        const head_dim: u32 = 32;
+        const conv_k: u32 = 4;
+        const ssm_n_heads: u32 = 2;
+        const ssm_head_dim: u32 = 4;
+        const ssm_inner: u32 = ssm_n_heads * ssm_head_dim;
+        const ssm_n_groups: u32 = 2;
+        const ssm_state_size: u32 = 4;
+        const conv_dim: u32 = ssm_inner + 2 * ssm_n_groups * ssm_state_size;
+        const conv_len: usize = @as(usize, conv_k - 1) * conv_dim;
+        const ssm_len: usize = @as(usize, ssm_n_heads) * ssm_head_dim * ssm_state_size;
+        const kv_elems: usize = @as(usize, n_pos) * n_kv_heads * head_dim;
+
+        const conv_f32 = try a.alloc(f32, conv_len);
+        defer a.free(conv_f32);
+        const ssm_f32 = try a.alloc(f32, ssm_len);
+        defer a.free(ssm_f32);
+        @memset(conv_f32, 0.25);
+        @memset(ssm_f32, -0.25);
+        const rec_layers = [_]page_mod.StagedRecurrentLayer{.{
+            .layer_id = 0,
+            .conv_rows = conv_k - 1,
+            .conv_dim = conv_dim,
+            .conv_f32 = conv_f32,
+            .state_d0 = ssm_n_heads,
+            .state_d1 = ssm_head_dim,
+            .state_d2 = ssm_state_size,
+            .state_f32 = ssm_f32,
+        }};
+
+        const k_bf16 = try a.alloc(u16, kv_elems);
+        defer a.free(k_bf16);
+        const v_bf16 = try a.alloc(u16, kv_elems);
+        defer a.free(v_bf16);
+        @memset(k_bf16, 0x3F80);
+        @memset(v_bf16, 0x3F00);
+        const kv_layers = [_]page_mod.StagedKvLayer{.{
+            .layer_id = 1,
+            .is_global = true,
+            .n_kv_heads = n_kv_heads,
+            .n_tokens = n_pos,
+            .head_dim = head_dim,
+            .k_bhtd_bf16 = k_bf16,
+            .v_bhtd_bf16 = v_bf16,
+        }};
+
+        const last_hidden = try a.alloc(f32, hidden);
+        defer a.free(last_hidden);
+        @memset(last_hidden, 0.125);
+
+        const chdr: mk.mk_chsp_header_t = .{
+            .hidden = hidden,
+            .n_mamba = 1,
+            .n_attn = 1,
+            .n_heads = 2,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .rope_dim = 0,
+            .ssm_conv_kernel = conv_k,
+            .ssm_inner_size = ssm_inner,
+            .ssm_n_groups = ssm_n_groups,
+            .ssm_state_size = ssm_state_size,
+            .ssm_n_heads = ssm_n_heads,
+            .ssm_head_dim = ssm_head_dim,
+            .kv_type = mk.MK_HYBRID_KV_F16,
+            .last_hidden_valid = 1,
+            .position_contract_len = 0,
+            .layer_pattern_len = 2,
+            .position_contract = null,
+            .layer_pattern = null,
+        };
+        const chsp_wire = try page_mod.encodeChspFromHost(a, .{
+            .meta = .{
+                .n_pos = n_pos,
+                .tmax = 64,
+                .model_fingerprint = @splat(0x11),
+                .tokenizer_fingerprint = @splat(0x22),
+                .adapter_fingerprint = @splat(0x33),
+                .prefix_token_sha256 = @splat(0x44),
+                .recurrent_quant = .int8_g32,
+                .kv_type = .f16,
+            },
+            .header = chdr,
+            .position_contract = "",
+            .layer_pattern = "M*",
+            .recurrent_layers = &rec_layers,
+            .kv_layers = &kv_layers,
+            .last_hidden_f32 = last_hidden,
+        });
+        defer a.free(chsp_wire);
+
+        const exact_chsp_decoded: u64 =
+            @as(u64, conv_len + ssm_len) * 4 +
+            @as(u64, kv_elems) * 8 +
+            @as(u64, hidden) * 4;
+        try testing.expectEqual(@as(?u64, exact_chsp_decoded), page_mod.inspectChspFullDecodedBytes(chsp_wire));
+
+        var cascade_layers = [_]mongrelkv.LayerSpec{
+            .{ .kind = .mamba2 },
+            .{ .kind = .full, .head_dim = head_dim, .n_kv_heads = n_kv_heads },
+        };
+        const cascade_geo: mongrelkv.ModelGeometry = .{
+            .arch = .nemotron_h_cascade,
+            .model_type = "nemotron_h",
+            .num_hidden_layers = 2,
+            .hidden_size = hidden,
+            .max_context = 64,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .ssm_conv_kernel = conv_k,
+            .ssm_inner_size = ssm_inner,
+            .ssm_n_groups = ssm_n_groups,
+            .ssm_state_size = ssm_state_size,
+            .ssm_n_heads = ssm_n_heads,
+            .ssm_head_dim = ssm_head_dim,
+            .layers = &cascade_layers,
+        };
+        const vp: security.VerifiedPage = .{
+            .bytes = chsp_wire,
+            .crc32 = security.computeCrc32(chsp_wire),
+            .sha256_hex = security.computeSha256Hex(chsp_wire),
+        };
+        var ce: security.ByteCeilingExceeded = .{
+            .kind = .decoded,
+            .required_bytes = 0,
+            .limit_bytes = 0,
+            .hard_max_bytes = security.HARD_MAX_DECODED_BYTES,
+        };
+        try testing.expectError(error.DecodedSizeLimitExceeded, page_mod.stageVerifiedPage(a, &vp, &cascade_geo, .{
+            .max_decoded_bytes = @intCast(exact_chsp_decoded - 1),
+            .ceiling_error = &ce,
+        }));
+        try testing.expectEqual(security.ByteCeilingKind.decoded, ce.kind);
+        try testing.expectEqual(exact_chsp_decoded, ce.required_bytes);
+
+        var ok_staged = try page_mod.stageVerifiedPage(a, &vp, &cascade_geo, .{
+            .max_decoded_bytes = @intCast(exact_chsp_decoded),
+        });
+        defer ok_staged.deinit();
+        try testing.expectEqual(page_mod.PageFormat.chsp, ok_staged.format);
+
+        // 2b. Craft a CHSP header whose decoded size exceeds 1 GiB (~1.5 GiB) and confirm no hidden 1 GiB cap!
+        if (@sizeOf(usize) > 4) {
+            var big_hdr: [152 + 58 + 1]u8 = @splat(0);
+            @memcpy(big_hdr[0..4], "CHSP");
+            std.mem.writeInt(u16, big_hdr[4..6], 2, .little);
+            std.mem.writeInt(u16, big_hdr[6..8], mk.MK_HYBRID_FLAG_RECURRENT_INT8_G32, .little);
+            std.mem.writeInt(u32, big_hdr[8..12], 152 + 58 + 1, .little);
+            std.mem.writeInt(u32, big_hdr[12..16], 0, .little);
+            const big_n_pos: u32 = 196608;
+            std.mem.writeInt(u32, big_hdr[16..20], big_n_pos, .little);
+            std.mem.writeInt(u32, big_hdr[20..24], big_n_pos, .little);
+            const fh = big_hdr[152 .. 152 + 58];
+            std.mem.writeInt(u32, fh[0..4], 16, .little); // hidden
+            std.mem.writeInt(u32, fh[4..8], 0, .little); // n_mamba
+            std.mem.writeInt(u32, fh[8..12], 1, .little); // n_attn
+            std.mem.writeInt(u32, fh[12..16], 4, .little); // n_heads
+            std.mem.writeInt(u32, fh[16..20], 4, .little); // n_kv_heads
+            std.mem.writeInt(u32, fh[20..24], 256, .little); // head_dim
+            std.mem.writeInt(u32, fh[28..32], 1, .little); // ssm_conv_kernel
+            fh[52] = mk.MK_HYBRID_KV_F16;
+            fh[53] = 1; // last_hidden_valid
+            std.mem.writeInt(u16, fh[54..56], 0, .little); // position_contract_len
+            std.mem.writeInt(u16, fh[56..58], 1, .little); // layer_pattern_len
+            big_hdr[152 + 58] = '*';
+            const big_req = page_mod.inspectChspFullDecodedBytes(&big_hdr) orelse return error.TestUnexpectedResult;
+            try testing.expect(big_req > 1024 * 1024 * 1024);
+            try testing.expectEqual(@as(u64, big_n_pos) * 4 * 256 * 8 + 16 * 4, big_req);
+
+            // Also verify > 16 GiB (above HARD_MAX_DECODED_BYTES) still reports the exact full requirement.
+            const huge_n_pos: u32 = 2_621_440; // 20 GiB
+            std.mem.writeInt(u32, big_hdr[16..20], huge_n_pos, .little);
+            std.mem.writeInt(u32, big_hdr[20..24], huge_n_pos, .little);
+            const huge_req = page_mod.inspectChspFullDecodedBytes(&big_hdr) orelse return error.TestUnexpectedResult;
+            try testing.expect(huge_req > security.HARD_MAX_DECODED_BYTES);
+            try testing.expectEqual(@as(u64, huge_n_pos) * 4 * 256 * 8 + 16 * 4, huge_req);
+        }
+    }
 }

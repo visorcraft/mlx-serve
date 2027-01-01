@@ -5,6 +5,7 @@ const registry = @import("../../../host/registry/registry.zig");
 const distributed = @import("../cluster/distributed.zig");
 const pack_identity = @import("../cache/pack_identity.zig");
 const mongrelkv = @import("../../../sdk/mongrelkv/root.zig");
+const mongrelkv_shared = @import("../../../sdk/mongrelkv_shared.zig");
 const mongrelkv_hydrate = @import("../mongrelkv_hydrate.zig");
 const LoadedModel = registry.LoadedModel;
 
@@ -54,6 +55,7 @@ pub fn freeMlx(self: *LoadedModel) void {
     }
     if (self.transformer) |x| {
         mongrelkv_hydrate.invalidateModelCache(x);
+        mongrelkv_shared.admissionCache().invalidatePathMetaCache();
         mongrelkv.invalidateBaseFingerprintCache(self.path);
         x.deinit();
         self.allocator.destroy(x);

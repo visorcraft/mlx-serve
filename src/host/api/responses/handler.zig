@@ -371,8 +371,8 @@ fn handleResponsesInner(
         return;
     }
     if (mongrelkv_api.forRequest(allocator, stream, root, lm, false)) |r| {
-        log.warn("POST /v1/responses -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
-        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
+        log.warn("POST /v1/responses -> {d} (mongrelkv: {s})\n", .{ r.code, r.message() });
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.message(), r.code);
         return;
     }
     defer stream.clearMongrelKv();
@@ -696,8 +696,8 @@ fn handleResponsesInner(
     }
     if (mongrelkv_api.rejectMultimodalWithOffset(stream, mm.embeddings != null)) |r| {
         allocator.free(prompt_ids_raw);
-        log.warn("POST /v1/responses -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
-        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
+        log.warn("POST /v1/responses -> {d} (mongrelkv: {s})\n", .{ r.code, r.message() });
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.message(), r.code);
         return;
     }
     const prompt_ids = prompt_ids_raw;

@@ -8,6 +8,7 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const os_mutex = @import("../../sdk/util/os_mutex.zig");
 const mongrelkv = @import("../../sdk/mongrelkv/root.zig");
+const mongrelkv_shared = @import("../../sdk/mongrelkv_shared.zig");
 const transformer_mod = @import("transformer.zig");
 const Slot = @import("slot.zig").Slot;
 const log = @import("../../sdk/util/log.zig");
@@ -15,8 +16,8 @@ const log = @import("../../sdk/util/log.zig");
 const Transformer = transformer_mod.Transformer;
 const SSMCacheEntry = transformer_mod.SSMCacheEntry;
 
-pub const DEFAULT_GPU_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
-pub const DEFAULT_GPU_CACHE_MAX_ENTRIES: usize = 16;
+pub const DEFAULT_GPU_CACHE_MAX_BYTES: usize = mongrelkv.DEFAULT_GPU_HYDRATED_CACHE_MAX_BYTES;
+pub const DEFAULT_GPU_CACHE_MAX_ENTRIES: usize = mongrelkv.DEFAULT_GPU_HYDRATED_CACHE_MAX_ENTRIES;
 
 fn dtypeByteWidth(dt: mlx.mlx_dtype) usize {
     return switch (dt) {
@@ -162,6 +163,19 @@ const GpuCacheKey = struct {
     captured_token_origin: u32,
     kv_dtype: mlx.mlx_dtype,
     ssm_dtype: mlx.mlx_dtype,
+
+    fn toResidencyKey(self: *const GpuCacheKey) mongrelkv.HydratedResidencyKey {
+        return .{
+            .model_ptr = self.model_ptr,
+            .isolation_salt = self.isolation_salt,
+            .page_sha256 = self.page_sha256,
+            .page_crc32 = self.page_crc32,
+            .pos_offset = self.pos_offset,
+            .captured_token_origin = self.captured_token_origin,
+            .kv_dtype_id = @intCast(@intFromEnum(self.kv_dtype)),
+            .ssm_dtype_id = @intCast(@intFromEnum(self.ssm_dtype)),
+        };
+    }
 
     fn eql(a: *const GpuCacheKey, b: *const GpuCacheKey) bool {
         return a.model_ptr == b.model_ptr and
@@ -309,33 +323,62 @@ const HydratedGpuCache = struct {
 
         self.mu.lock();
         defer self.mu.unlock();
+        const registry = mongrelkv_shared.hydratedRegistry();
 
-        // Replace existing matching key if already inserted concurrently.
-        for (self.entries.items, 0..) |*e, idx| {
+        // Replace an existing matching key in-place so replacement cannot fail with OOM
+        // and never drops an active residency lease on that key.
+        for (self.entries.items) |*e| {
             if (e.key.eql(&key)) {
-                self.total_bytes -|= e.bytes;
-                e.deinit(a);
-                _ = self.entries.orderedRemove(idx);
-                break;
+                self.clock += 1;
+                entry.last_used = self.clock;
+                var old = e.*;
+                self.total_bytes -|= old.bytes;
+                e.* = entry;
+                self.total_bytes += bytes;
+                old.deinit(a);
+                registry.record(key.toResidencyKey());
+                ok = true;
+                return;
             }
         }
         while (self.entries.items.len > 0 and (self.total_bytes + bytes > self.max_bytes or self.entries.items.len >= self.max_entries)) {
-            var oldest_idx: usize = 0;
-            var oldest_ts: u64 = std.math.maxInt(u64);
-            for (self.entries.items, 0..) |e, idx| {
-                if (e.last_used < oldest_ts) {
-                    oldest_ts = e.last_used;
-                    oldest_idx = idx;
+            // Select the least-recently-used unpinned entry without transiently removing any
+            // other entry from the residency registry.
+            var tried: [64]bool = @splat(false);
+            var victim_idx: ?usize = null;
+            while (true) {
+                var best_idx: ?usize = null;
+                var best_ts: u64 = std.math.maxInt(u64);
+                for (self.entries.items, 0..) |e, idx| {
+                    if (idx < tried.len and tried[idx]) continue;
+                    if (e.last_used < best_ts) {
+                        best_ts = e.last_used;
+                        best_idx = idx;
+                    }
                 }
+                const cand = best_idx orelse break;
+                const rkey = self.entries.items[cand].key.toResidencyKey();
+                if (registry.tryRemoveIfUnpinned(&rkey)) {
+                    victim_idx = cand;
+                    break;
+                }
+                if (cand < tried.len) tried[cand] = true else break;
             }
-            var victim = self.entries.orderedRemove(oldest_idx);
-            self.total_bytes -|= victim.bytes;
-            victim.deinit(a);
+            if (victim_idx) |idx| {
+                var victim = self.entries.orderedRemove(idx);
+                self.total_bytes -|= victim.bytes;
+                victim.deinit(a);
+            } else {
+                // Every resident entry is currently pinned by an in-flight request; keep them resident
+                // and skip caching this new entry rather than breaking an active residency lease.
+                return;
+            }
         }
         self.clock += 1;
         entry.last_used = self.clock;
         self.entries.append(a, entry) catch return;
         self.total_bytes += bytes;
+        registry.record(key.toResidencyKey());
         ok = true;
     }
 
@@ -352,6 +395,7 @@ const HydratedGpuCache = struct {
                 victim.deinit(a);
             }
         }
+        mongrelkv_shared.hydratedRegistry().invalidateModel(model_ptr);
     }
 
     fn clearAll(self: *HydratedGpuCache) void {
@@ -361,6 +405,7 @@ const HydratedGpuCache = struct {
         for (self.entries.items) |*e| e.deinit(a);
         self.entries.clearAndFree(a);
         self.total_bytes = 0;
+        mongrelkv_shared.hydratedRegistry().clearAll();
     }
 };
 
@@ -521,7 +566,7 @@ pub fn hydrateSlotWithPrefix(
             return error.MongrelKvGeometryMismatch;
         }
     }
-    if (!is_partial and (staged.recurrent_layers.len > 0 or staged.qsa_indexers.len > 0 or staged.ple_conv_f32.len > 0 or staged.tok_hist.len > 0)) {
+    if (!is_partial and (staged.recurrent_layers.len > 0 or staged.qsa_indexers.len > 0 or staged.has_ple_conv or staged.ple_conv_f32.len > 0 or staged.tok_hist.len > 0)) {
         const ssm = slot.ssm_entries orelse return error.MongrelKvUnsupportedArchitecture;
         for (staged.recurrent_layers) |r| {
             if (r.layer_id >= ssm.len) return error.MongrelKvGeometryMismatch;
@@ -529,7 +574,7 @@ pub fn hydrateSlotWithPrefix(
         for (staged.qsa_indexers) |q| {
             if (q.layer_id >= ssm.len) return error.MongrelKvGeometryMismatch;
         }
-        if ((staged.ple_conv_f32.len > 0 or staged.tok_hist.len > 0) and staged.ple_layer_id >= ssm.len) {
+        if ((staged.has_ple_conv or staged.ple_conv_f32.len > 0 or staged.tok_hist.len > 0) and staged.ple_layer_id >= ssm.len) {
             return error.MongrelKvGeometryMismatch;
         }
     }
@@ -585,6 +630,12 @@ pub fn hydrateSlotWithPrefix(
 
     const gpu_cache_hit = try g_gpu_cache.lookupRetained(&cache_key, gpu_kv, gpu_rec, gpu_qsa, &gpu_ple);
     if (!gpu_cache_hit) {
+        if (staged.metadata_only) {
+            const miss_rkey = cache_key.toResidencyKey();
+            mongrelkv_shared.hydratedRegistry().remove(&miss_rkey);
+            mongrelkv_shared.admissionCache().invalidatePathMetaCache();
+            return error.MongrelKvHydratedCacheEvicted;
+        }
         const eval_vec = mlx.mlx_vector_array_new();
         if (eval_vec.ctx == null) return error.OutOfMemory;
         defer _ = mlx.mlx_vector_array_free(eval_vec);

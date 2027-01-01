@@ -5,6 +5,7 @@ const std = @import("std");
 const log = @import("../../sdk/util/log.zig");
 const keyfile = @import("../keyfile.zig");
 const mongrelkv = @import("../../sdk/mongrelkv/root.zig");
+const mongrelkv_shared = @import("../../sdk/mongrelkv_shared.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const Conn = @import("../http/conn.zig").Conn;
 const http_server = @import("../http/server.zig");
@@ -131,8 +132,77 @@ fn forRequestInternal(
         return .{ .msg = "Loaded model layer count exceeds MongrelKV geometry capacity (128 layers)" };
     };
     const launch_cfg: ?*const LaunchConfig = if (http_server.g_mongrel_kv) |*c| c else null;
+
+    const ProbeCtx = struct {
+        registry: *mongrelkv.HydratedResidencyRegistry,
+        model_ptr: usize,
+        kv_dtype_id: u32,
+        ssm_dtype_mhsp: u32,
+        ssm_dtype_other: u32,
+
+        fn makeKey(self: *const @This(), target: *const mongrelkv.HydratedProbeTarget) mongrelkv.HydratedResidencyKey {
+            return .{
+                .model_ptr = self.model_ptr,
+                .isolation_salt = target.isolation_salt,
+                .page_sha256 = target.page_sha256,
+                .page_crc32 = target.page_crc32,
+                .pos_offset = target.pos_offset,
+                .captured_token_origin = target.captured_token_origin,
+                .kv_dtype_id = self.kv_dtype_id,
+                .ssm_dtype_id = if (target.format == .mhsp) self.ssm_dtype_mhsp else self.ssm_dtype_other,
+            };
+        }
+
+        fn isResident(raw: *const anyopaque, target: *const mongrelkv.HydratedProbeTarget) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const key = self.makeKey(target);
+            return self.registry.contains(&key);
+        }
+
+        fn releaseLease(raw_reg: *anyopaque, key: *const mongrelkv.HydratedResidencyKey, generation: u64) void {
+            const reg: *mongrelkv.HydratedResidencyRegistry = @ptrCast(@alignCast(raw_reg));
+            reg.releasePin(key, generation);
+        }
+
+        fn acquireLease(raw: *const anyopaque, target: *const mongrelkv.HydratedProbeTarget) ?mongrelkv.HydratedResidencyLease {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const key = self.makeKey(target);
+            const gen = self.registry.tryPin(&key) orelse return null;
+            return .{
+                .ctx = self.registry,
+                .release_fn = releaseLease,
+                .key = key,
+                .generation = gen,
+            };
+        }
+    };
+    const probe_ctx: ProbeCtx = .{
+        .registry = mongrelkv_shared.hydratedRegistry(),
+        .model_ptr = if (lm.transformer) |x| @intFromPtr(x) else 0,
+        .kv_dtype_id = @intCast(@intFromEnum(cfg.actDtype())),
+        .ssm_dtype_mhsp = @intCast(@intFromEnum(cfg.ssmStateDtype())),
+        .ssm_dtype_other = @intCast(@intFromEnum(@as(@TypeOf(cfg.actDtype()), .float32))),
+    };
+    const probe: ?mongrelkv.HydratedResidencyProbe = if (lm.transformer != null) .{
+        .ctx = &probe_ctx,
+        .is_resident_fn = ProbeCtx.isResident,
+        .acquire_lease_fn = ProbeCtx.acquireLease,
+    } else null;
+
     var prep: ?*PreparedRequest = null;
-    if (mongrelkv.request.prepareForRequestWithEndpoint(allocator, root, launch_cfg, &geo, lm.path, lm.engineBacked(), has_media, is_completions, &prep)) |rej| {
+    if (mongrelkv.request.prepareForRequestWithCacheAndProbe(
+        mongrelkv_shared.admissionCache(),
+        allocator,
+        root,
+        launch_cfg,
+        &geo,
+        lm.path,
+        lm.engineBacked(),
+        has_media,
+        is_completions,
+        probe,
+        &prep,
+    )) |rej| {
         return rej;
     }
     if (prep) |p| {

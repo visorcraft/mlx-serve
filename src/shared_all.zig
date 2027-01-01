@@ -48,6 +48,8 @@ pub const cells = .{
     @import("sdk/blocks/dit/row_split.zig").share_shared,
     @import("sdk/blocks/dit/w8a8.zig").w8a8State_shared,
     @import("sdk/blocks/moe/gather_qmv_rows.zig").moeStats_shared,
+    @import("sdk/mongrelkv_shared.zig").admission_cache_shared,
+    @import("sdk/mongrelkv_shared.zig").hydrated_registry_shared,
     @import("sdk/quant/gguf/claim.zig").claimState_shared,
     @import("sdk/util/log.zig").sinks_shared,
     @import("sdk/util/log.zig").scope_tls,

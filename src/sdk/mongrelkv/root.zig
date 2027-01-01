@@ -9,12 +9,21 @@ pub const security = @import("security.zig");
 pub const page = @import("page.zig");
 pub const request = @import("request.zig");
 
+pub const DEFAULT_GPU_HYDRATED_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_GPU_HYDRATED_CACHE_MAX_ENTRIES: usize = 16;
+
 pub const Policy = security.Policy;
 pub const VerifiedPage = security.VerifiedPage;
 pub const SecurityError = security.SecurityError;
 pub const BaseFingerprint = security.BaseFingerprint;
 pub const ModelBaseFingerprint = security.ModelBaseFingerprint;
 pub const ManifestInfo = security.ManifestInfo;
+pub const ByteCeilingKind = security.ByteCeilingKind;
+pub const BlobCeilingSource = security.BlobCeilingSource;
+pub const ByteCeilingExceeded = security.ByteCeilingExceeded;
+pub const FileStatIdentity = security.FileStatIdentity;
+pub const BundleStatIdentity = security.BundleStatIdentity;
+pub const ConfinedBundleRaw = security.ConfinedBundleRaw;
 
 pub const PageFormat = page.PageFormat;
 pub const RopeStyle = page.RopeStyle;
@@ -44,9 +53,19 @@ pub const f32SliceToBf16Checked = page.f32SliceToBf16Checked;
 pub const encodeMkkvFromBhtd = page.encodeMkkvFromBhtd;
 pub const encodeMhspFromHost = page.encodeMhspFromHost;
 pub const encodeChspFromHost = page.encodeChspFromHost;
+pub const inspectMhspFullDecodedBytes = page.inspectMhspFullDecodedBytes;
+pub const inspectChspFullDecodedBytes = page.inspectChspFullDecodedBytes;
 pub const LaunchConfig = request.LaunchConfig;
 pub const Rejection = request.Rejection;
 pub const PreparedRequest = request.PreparedRequest;
+pub const HydratedResidencyKey = request.HydratedResidencyKey;
+pub const HydratedResidencyLease = request.HydratedResidencyLease;
+pub const HydratedResidencyRegistry = request.HydratedResidencyRegistry;
+pub const HydratedProbeTarget = request.HydratedProbeTarget;
+pub const HydratedResidencyProbe = request.HydratedResidencyProbe;
+pub const VerifiedPageSummary = request.VerifiedPageSummary;
+pub const PageAdmissionCache = request.PageAdmissionCache;
+pub const AdmissionCacheStats = request.AdmissionCacheStats;
 pub const buildSaltedPrefixKey = request.buildSaltedPrefixKey;
 pub const invalidateBaseFingerprintCache = request.invalidateBaseFingerprintCache;
 pub const clearBaseFingerprintCache = request.clearBaseFingerprintCache;
@@ -254,6 +273,7 @@ pub const CpuReferenceCache = struct {
     ) !u32 {
         // Phase 1: Re-verify integrity & bounds BEFORE mutating any layer.
         try staged.verifyStagedIntegrity(pinned_sha256, pinned_crc32);
+        if (staged.metadata_only) return error.ToctouMismatch;
         const plan = try staged.slicePlan(self.step);
         switch (plan.kind) {
             .already_covered => return 0,

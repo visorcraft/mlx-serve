@@ -194,8 +194,8 @@ pub fn handleCompletions(
         return;
     }
     if (mongrelkv_api.forCompletionsRequest(allocator, stream, root, lm, false)) |r| {
-        log.warn("POST /v1/completions -> {d} (mongrelkv: {s})\n", .{ r.code, r.msg });
-        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.msg, r.code);
+        log.warn("POST /v1/completions -> {d} (mongrelkv: {s})\n", .{ r.code, r.message() });
+        try sendErrorResponse(allocator, stream, r.status, "invalid_request_error", r.message(), r.code);
         return;
     }
     defer stream.clearMongrelKv();
