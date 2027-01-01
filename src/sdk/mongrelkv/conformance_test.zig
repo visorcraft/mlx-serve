@@ -108,7 +108,7 @@ fn boltE4bGeometry() mongrelkv.ModelGeometry {
     };
 }
 
-test "mongrelkv conformance: all 11 positive fixtures match byte_len, CRC32, SHA-256, and dequantized FP32 digests" {
+test "mongrelkv conformance: all 15 positive fixtures match byte_len, CRC32, SHA-256, and dequantized FP32 digests" {
     const a = testing.allocator;
     const dir = (try findConformanceDir(a)) orelse return error.SkipZigTest;
     defer a.free(dir);
@@ -118,7 +118,7 @@ test "mongrelkv conformance: all 11 positive fixtures match byte_len, CRC32, SHA
     const parsed = try std.json.parseFromSlice(std.json.Value, a, vec_bytes, .{});
     defer parsed.deinit();
     const pos_arr = parsed.value.object.get("positive").?.array.items;
-    try testing.expectEqual(@as(usize, 11), pos_arr.len);
+    try testing.expectEqual(@as(usize, 15), pos_arr.len);
 
     for (pos_arr) |item| {
         const obj = item.object;
@@ -136,10 +136,15 @@ test "mongrelkv conformance: all 11 positive fixtures match byte_len, CRC32, SHA
         try testing.expectEqualStrings(exp_sha, &actual_sha);
 
         if (std.mem.eql(u8, fmt_s, "MKKV")) {
+            const strict_bolt: c_int = if (obj.get("strict_bolt_geometry")) |sb|
+                (if (sb.bool) @as(c_int, 1) else @as(c_int, 0))
+            else
+                @as(c_int, 1);
             var p: mk.mk_mkkv_page_t = undefined;
-            try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_parse(raw.ptr, raw.len, 1, &p));
+            try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_parse(raw.ptr, raw.len, strict_bolt, &p));
             defer mk.mk_mkkv_page_free(&p);
 
+            const is_mla = (p.scope == mk.MK_SCOPE_GENERIC_MLA);
             var hctx: mk.mk_sha256_ctx_t = undefined;
             mk.mk_sha256_init(&hctx);
             for (0..p.n_layers) |li| {
@@ -147,11 +152,27 @@ test "mongrelkv conformance: all 11 positive fixtures match byte_len, CRC32, SHA
                 const elems: usize = @as(usize, p.n_tokens) * @as(usize, p.n_kv_heads) * @as(usize, lv.head_dim);
                 const kf = try a.alloc(f32, elems);
                 defer a.free(kf);
-                const vf = try a.alloc(f32, elems);
-                defer a.free(vf);
-                try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_dequantize_layer(&p, li, kf.ptr, vf.ptr, elems));
-                sha256UpdateF32Le(&hctx, kf);
-                sha256UpdateF32Le(&hctx, vf);
+                if (is_mla) {
+                    try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_dequantize_layer(&p, li, kf.ptr, null, elems));
+                    sha256UpdateF32Le(&hctx, kf);
+                } else {
+                    const vf = try a.alloc(f32, elems);
+                    defer a.free(vf);
+                    try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_dequantize_layer(&p, li, kf.ptr, vf.ptr, elems));
+                    sha256UpdateF32Le(&hctx, kf);
+                    sha256UpdateF32Le(&hctx, vf);
+                }
+                if (li == 0) {
+                    const first8 = obj.get("dequant_f32_first8").?.array.items;
+                    for (first8, 0..) |ev, fi| {
+                        const expected_f: f32 = switch (ev) {
+                            .float => |f| @floatCast(f),
+                            .integer => |iv| @floatFromInt(iv),
+                            else => return error.InvalidJson,
+                        };
+                        try testing.expectEqual(expected_f, kf[fi]);
+                    }
+                }
             }
             const dq_sha = sha256FinalHex(&hctx);
             try testing.expectEqualStrings(obj.get("dequant_f32_le_sha256").?.string, &dq_sha);
@@ -223,7 +244,26 @@ test "mongrelkv conformance: all 11 positive fixtures match byte_len, CRC32, SHA
     }
 }
 
-test "mongrelkv conformance: all adversarial negative fixtures fail closed" {
+fn expectedCStatusForError(exp_err: []const u8) !c_int {
+    if (std.mem.eql(u8, exp_err, "bad_magic")) return mk.MK_ERR_BAD_MAGIC;
+    if (std.mem.eql(u8, exp_err, "bad_version")) return mk.MK_ERR_UNSUPPORTED_VERSION;
+    if (std.mem.eql(u8, exp_err, "truncated")) return mk.MK_ERR_TRUNCATED;
+    if (std.mem.eql(u8, exp_err, "trailing_bytes")) return mk.MK_ERR_TRAILING_BYTES;
+    if (std.mem.eql(u8, exp_err, "nonzero_flags") or std.mem.eql(u8, exp_err, "enable_thinking_forbidden")) return mk.MK_ERR_BAD_FLAGS;
+    if (std.mem.eql(u8, exp_err, "invalid_quant_id") or
+        std.mem.eql(u8, exp_err, "unsupported_kv_type") or
+        std.mem.eql(u8, exp_err, "non_canonical_int8") or
+        std.mem.eql(u8, exp_err, "negative_scale") or
+        std.mem.eql(u8, exp_err, "non_canonical_zero_scale")) return mk.MK_ERR_BAD_QUANT;
+    if (std.mem.eql(u8, exp_err, "non_finite")) return mk.MK_ERR_NON_FINITE;
+    if (std.mem.eql(u8, exp_err, "prefix_sha_mismatch")) return mk.MK_ERR_DIGEST_MISMATCH;
+    if (std.mem.eql(u8, exp_err, "invalid_layer_id") or
+        std.mem.eql(u8, exp_err, "n_pos_exceeds_tmax") or
+        std.mem.eql(u8, exp_err, "invalid_header")) return mk.MK_ERR_BAD_HEADER;
+    return error.InvalidJson;
+}
+
+test "mongrelkv conformance: all 38 adversarial negative fixtures fail closed" {
     const a = testing.allocator;
     const dir = (try findConformanceDir(a)) orelse return error.SkipZigTest;
     defer a.free(dir);
@@ -233,13 +273,36 @@ test "mongrelkv conformance: all adversarial negative fixtures fail closed" {
     const parsed = try std.json.parseFromSlice(std.json.Value, a, vec_bytes, .{});
     defer parsed.deinit();
     const neg_arr = parsed.value.object.get("negative").?.array.items;
-    try testing.expect(neg_arr.len >= 24);
+    try testing.expectEqual(@as(usize, 38), neg_arr.len);
 
     for (neg_arr) |item| {
         const obj = item.object;
         const rel = obj.get("path").?.string;
+        const fmt_s = obj.get("format").?.string;
+        const exp_err = obj.get("expected_error").?.string;
+        const want_st = try expectedCStatusForError(exp_err);
         const raw = try readLocalFile(a, dir, rel);
         defer a.free(raw);
+
+        const strict_bolt_bool: bool = if (obj.get("strict_bolt_geometry")) |sb| sb.bool else true;
+        if (std.mem.eql(u8, fmt_s, "MKKV")) {
+            var p: mk.mk_mkkv_page_t = undefined;
+            try testing.expectEqual(want_st, mk.mk_mkkv_parse(raw.ptr, raw.len, if (strict_bolt_bool) 1 else 0, &p));
+        } else if (std.mem.eql(u8, fmt_s, "MHSP")) {
+            var hp: mk.mk_mhsp_page_t = undefined;
+            try testing.expectEqual(want_st, mk.mk_mhsp_decode(raw.ptr, raw.len, &hp));
+        } else if (std.mem.eql(u8, fmt_s, "CHSP")) {
+            var cp: mk.mk_chsp_page_t = undefined;
+            try testing.expectEqual(want_st, mk.mk_chsp_decode(raw.ptr, raw.len, &cp));
+        } else {
+            try testing.expectEqual(@as(?page_mod.PageFormat, null), page_mod.detectFormat(raw));
+            var p: mk.mk_mkkv_page_t = undefined;
+            var hp: mk.mk_mhsp_page_t = undefined;
+            var cp: mk.mk_chsp_page_t = undefined;
+            try testing.expectEqual(want_st, mk.mk_mkkv_parse(raw.ptr, raw.len, 1, &p));
+            try testing.expectEqual(want_st, mk.mk_mhsp_decode(raw.ptr, raw.len, &hp));
+            try testing.expectEqual(want_st, mk.mk_chsp_decode(raw.ptr, raw.len, &cp));
+        }
 
         const fmt = page_mod.detectFormat(raw);
         if (fmt == null) continue; // bad_magic fails closed on detectFormat
@@ -256,12 +319,32 @@ test "mongrelkv conformance: all adversarial negative fixtures fail closed" {
         };
         try testing.expectError(
             error.DecodeFailed,
-            page_mod.stageVerifiedPage(a, &vp, &geo, .{ .strict_bolt_geometry = true }) catch |err| switch (err) {
-                error.NonFiniteValue, error.DecodeFailed, error.UnknownMagic, error.GeometryMismatch => error.DecodeFailed,
+            page_mod.stageVerifiedPage(a, &vp, &geo, .{ .strict_bolt_geometry = strict_bolt_bool }) catch |err| switch (err) {
+                error.NonFiniteValue, error.DecodeFailed, error.UnknownMagic, error.GeometryMismatch, error.UnsupportedArchitecture => error.DecodeFailed,
                 else => err,
             },
         );
     }
+
+    // Numeric parity vector (68th vector in v1.2.0 suite: direct FP32 division boundary).
+    const q8_obj = parsed.value.object.get("numeric_parity").?.object.get("q8_0_direct_division_boundary").?.object;
+    const inp_arr = q8_obj.get("input_f32_32").?.array.items;
+    var inp_f32: [32]f32 = undefined;
+    for (inp_arr, 0..) |iv, idx| {
+        inp_f32[idx] = switch (iv) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => return error.InvalidJson,
+        };
+    }
+    var q8_ptr: ?[*]u8 = null;
+    var q8_len: usize = 0;
+    try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_hybrid_kv_quantize_q8_0(&inp_f32, inp_f32.len, &q8_ptr, &q8_len));
+    defer mk.mk_free(q8_ptr);
+    try testing.expectEqual(@as(usize, 34), q8_len);
+    var q8_hex: [69]u8 = undefined;
+    mk.mk_hex_encode(q8_ptr.?, 34, &q8_hex);
+    try testing.expectEqualStrings(q8_obj.get("expected_q8_0_hex").?.string, q8_hex[0..68]);
 }
 
 test "mongrelkv conformance: all 3 RoPE rebasing fixtures match within 1e-6 with bit-exact unrotated dims" {
@@ -338,7 +421,7 @@ test "mongrelkv conformance: all 3 RoPE rebasing fixtures match within 1e-6 with
     try testing.expectError(error.UnsupportedRopeRebase, page_mod.rebaseRopeKeysF32(&dummy, 1, 8, .neox, 4, 4, 10000.0, 1.0, false, 1.0));
 }
 
-test "mongrelkv conformance: golden HMAC, bound provenance bundle, and all 5 negative security cases" {
+test "mongrelkv conformance: golden HMAC, bound provenance bundle, cache_salt_golden, and all 8 negative security cases" {
     const a = testing.allocator;
     const dir = (try findConformanceDir(a)) orelse return error.SkipZigTest;
     defer a.free(dir);
@@ -466,7 +549,22 @@ test "mongrelkv conformance: golden HMAC, bound provenance bundle, and all 5 neg
         .hmac_key = "mongrelkv-conformance-bundle-key",
     }));
 
-    // 9. Hybrid MHSP envelope<->manifest cross-check (family, representation_kind, n_pos, tmax, captured_token_origin).
+    // 9. Normative `spec/SECURITY.md` §5 `cache_salt_golden` exact match.
+    const csg = parsed.value.object.get("security").?.object.get("cache_salt_golden").?.object;
+    const csg_pages_json = csg.get("page_sha256s").?.array.items;
+    const csg_pages = try a.alloc([]const u8, csg_pages_json.len);
+    defer a.free(csg_pages);
+    for (csg_pages_json, 0..) |pv, idx| csg_pages[idx] = pv.string;
+    const computed_salt = security.computePrefixCacheIsolationSalt(
+        csg.get("tenant_id").?.string,
+        csg_pages,
+        csg.get("system_prompt_sha256").?.string,
+        csg.get("base_fingerprint").?.string,
+        @intCast(csg.get("pos_offset").?.integer),
+    );
+    try testing.expectEqualStrings(csg.get("expected_salt").?.string, &computed_salt);
+
+    // 10. Hybrid MHSP envelope<->manifest cross-check (family, representation_kind, n_pos, tmax, captured_token_origin).
     const mhsp_bytes = try readLocalFile(a, dir, "positive/mhsp_v2_int8_g32.mhsp");
     defer a.free(mhsp_bytes);
     const bad_mhsp_manifests = [_][]const u8{
@@ -1817,4 +1915,202 @@ test "mongrelkv base_fingerprint cache reads disk once per model dir and invalid
     mongrelkv.invalidateBaseFingerprintCache(tmp_dir);
     _ = (try mongrelkv.request.getCachedBaseFingerprint(a, tmp_dir)) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(before + 2, mongrelkv.request.baseFingerprintDiskReadCount());
+}
+
+test "mongrelkv v1.2.0: FWHT layer_quant_id 4/5 bit-exact staging (with & without RoPE) and scope_id=9 MLA fail-closed" {
+    const a = testing.allocator;
+    const geo = boltE4bGeometry();
+    const layer_ids = [_]u16{ 5, 11, 17, 23 };
+    const n_tokens: u32 = 4;
+    const n_kv_heads: u16 = 2;
+    const head_dim: u16 = 512;
+    const elems: usize = @as(usize, n_tokens) * @as(usize, n_kv_heads) * @as(usize, head_dim);
+
+    var k_src: [4][]f32 = undefined;
+    var v_src: [4][]f32 = undefined;
+    for (0..4) |li| {
+        k_src[li] = try a.alloc(f32, elems);
+        v_src[li] = try a.alloc(f32, elems);
+        for (0..elems) |i| {
+            const iv: i32 = @intCast((i + li * 7) % 19);
+            k_src[li][i] = @as(f32, @floatFromInt(iv - 9)) * 0.25;
+            v_src[li][i] = @as(f32, @floatFromInt(((i * 3 + li) % 23))) * 0.125 - 1.25;
+        }
+    }
+    defer for (0..4) |li| {
+        a.free(k_src[li]);
+        a.free(v_src[li]);
+    };
+
+    const ref_k_thd = try a.alloc(f32, elems);
+    defer a.free(ref_k_thd);
+    const ref_v_thd = try a.alloc(f32, elems);
+    defer a.free(ref_v_thd);
+    const ref_k_bhtd = try a.alloc(f32, elems);
+    defer a.free(ref_k_bhtd);
+    const ref_v_bhtd = try a.alloc(f32, elems);
+    defer a.free(ref_v_bhtd);
+    const ref_k_bf16 = try a.alloc(u16, elems);
+    defer a.free(ref_k_bf16);
+    const ref_v_bf16 = try a.alloc(u16, elems);
+    defer a.free(ref_v_bf16);
+
+    const fwht_cases = [_]struct { quants: [4]mk.mk_mkkv_quant_t, pos_offset: u32 }{
+        .{
+            .quants = .{
+                mk.MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT,
+                mk.MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT,
+                mk.MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT,
+                mk.MK_MKKV_QUANT_INT8_G32,
+            },
+            .pos_offset = 0,
+        },
+        .{
+            .quants = .{
+                mk.MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT,
+                mk.MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT,
+                mk.MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT,
+                mk.MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT,
+            },
+            .pos_offset = 64,
+        },
+    };
+    for (fwht_cases) |tc| {
+        var layers_in: [4]mk.mk_mkkv_layer_input_t = undefined;
+        for (0..4) |li| {
+            layers_in[li] = .{
+                .layer_id = layer_ids[li],
+                .is_global = 1,
+                .head_dim = head_dim,
+                .quant = tc.quants[li],
+                .k_f32 = k_src[li].ptr,
+                .v_f32 = v_src[li].ptr,
+            };
+        }
+        var raw_ptr: ?[*]u8 = null;
+        var raw_len: usize = 0;
+        try testing.expectEqual(
+            @as(c_int, mk.MK_OK),
+            mk.mk_mkkv_encode_v2(mk.MK_SCOPE_FA_5_11_17_23, n_tokens, n_kv_heads, &layers_in, layers_in.len, 1, &raw_ptr, &raw_len),
+        );
+        defer mk.mk_free(raw_ptr);
+        const blob = raw_ptr.?[0..raw_len];
+
+        var vp: security.VerifiedPage = .{
+            .bytes = blob,
+            .crc32 = security.computeCrc32(blob),
+            .sha256_hex = security.computeSha256Hex(blob),
+        };
+        var staged = try page_mod.stageVerifiedPage(a, &vp, &geo, .{
+            .pos_offset = tc.pos_offset,
+            .strict_bolt_geometry = true,
+        });
+        defer staged.deinit();
+
+        var c_page: mk.mk_mkkv_page_t = undefined;
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_parse(blob.ptr, blob.len, 1, &c_page));
+        defer mk.mk_mkkv_page_free(&c_page);
+        for (0..4) |li| {
+            try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_dequantize_layer(&c_page, li, ref_k_thd.ptr, ref_v_thd.ptr, elems));
+            if (tc.pos_offset != 0) {
+                const lspec = geo.layerSpec(layer_ids[li]);
+                try page_mod.rebaseRopeKeysF32(
+                    ref_k_thd,
+                    @as(usize, n_tokens) * @as(usize, n_kv_heads),
+                    tc.pos_offset,
+                    lspec.rope_style,
+                    head_dim,
+                    lspec.rope_dim,
+                    lspec.rope_base,
+                    lspec.freq_scale,
+                    lspec.has_k_norm_after_rope,
+                    lspec.yarn_ext_factor,
+                );
+            }
+            try page_mod.transposeThdToBhtdChecked(ref_k_thd, ref_k_bhtd, n_tokens, n_kv_heads, head_dim);
+            try page_mod.transposeThdToBhtdChecked(ref_v_thd, ref_v_bhtd, n_tokens, n_kv_heads, head_dim);
+            try page_mod.f32SliceToBf16Checked(ref_k_bhtd, ref_k_bf16);
+            try page_mod.f32SliceToBf16Checked(ref_v_bhtd, ref_v_bf16);
+            try testing.expectEqualSlices(u16, ref_k_bf16, staged.kv_layers[li].k_bhtd_bf16);
+            try testing.expectEqualSlices(u16, ref_v_bf16, staged.kv_layers[li].v_bhtd_bf16);
+        }
+    }
+
+    // scope_id=9 generic_mla (layer_quant_id 6 & 7): K-only parse/dequant succeeds, strict Bolt & stageMkkv fail closed.
+    const mla_specs = [_]struct { quant: mk.mk_mkkv_quant_t, hd: u16 }{
+        .{ .quant = mk.MK_MKKV_QUANT_MLA_INT4_G32_FWHT, .hd = 512 },
+        .{ .quant = mk.MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512, .hd = 576 },
+    };
+    for (mla_specs) |sp| {
+        const m_elems: usize = 2 * @as(usize, sp.hd);
+        const mk_src = try a.alloc(f32, m_elems);
+        defer a.free(mk_src);
+        for (0..m_elems) |i| {
+            mk_src[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.25;
+        }
+        var layers_in = [_]mk.mk_mkkv_layer_input_t{.{
+            .layer_id = 0,
+            .is_global = 1,
+            .head_dim = sp.hd,
+            .quant = sp.quant,
+            .k_f32 = mk_src.ptr,
+            .v_f32 = null,
+        }};
+        var raw_ptr: ?[*]u8 = null;
+        var raw_len: usize = 0;
+        try testing.expectEqual(
+            @as(c_int, mk.MK_OK),
+            mk.mk_mkkv_encode_v2(mk.MK_SCOPE_GENERIC_MLA, 2, 1, &layers_in, layers_in.len, 0, &raw_ptr, &raw_len),
+        );
+        defer mk.mk_free(raw_ptr);
+        const blob = raw_ptr.?[0..raw_len];
+
+        var strict_page: mk.mk_mkkv_page_t = undefined;
+        try testing.expect(mk.mk_mkkv_parse(blob.ptr, blob.len, 1, &strict_page) != mk.MK_OK);
+
+        var mla_page: mk.mk_mkkv_page_t = undefined;
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_parse(blob.ptr, blob.len, 0, &mla_page));
+        defer mk.mk_mkkv_page_free(&mla_page);
+        try testing.expectEqual(@as(mk.mk_mkkv_scope_t, mk.MK_SCOPE_GENERIC_MLA), mla_page.scope);
+        const k_out = try a.alloc(f32, m_elems);
+        defer a.free(k_out);
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_dequantize_layer(&mla_page, 0, k_out.ptr, null, m_elems));
+
+        var vp: security.VerifiedPage = .{
+            .bytes = blob,
+            .crc32 = security.computeCrc32(blob),
+            .sha256_hex = security.computeSha256Hex(blob),
+        };
+        try testing.expectError(error.UnsupportedArchitecture, page_mod.stageVerifiedPage(a, &vp, &geo, .{ .strict_bolt_geometry = false }));
+    }
+
+    // Verify StageOptions.max_decoded_bytes admission ceiling fails closed before allocating KV buffers.
+    var cap_layers: [4]mk.mk_mkkv_layer_input_t = undefined;
+    for (0..4) |li| {
+        cap_layers[li] = .{
+            .layer_id = layer_ids[li],
+            .is_global = 1,
+            .head_dim = head_dim,
+            .quant = mk.MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT,
+            .k_f32 = k_src[li].ptr,
+            .v_f32 = v_src[li].ptr,
+        };
+    }
+    var cap_ptr: ?[*]u8 = null;
+    var cap_len: usize = 0;
+    try testing.expectEqual(
+        @as(c_int, mk.MK_OK),
+        mk.mk_mkkv_encode_v2(mk.MK_SCOPE_FA_5_11_17_23, n_tokens, n_kv_heads, &cap_layers, cap_layers.len, 1, &cap_ptr, &cap_len),
+    );
+    defer mk.mk_free(cap_ptr);
+    const cap_blob = cap_ptr.?[0..cap_len];
+    var cap_vp: security.VerifiedPage = .{
+        .bytes = cap_blob,
+        .crc32 = security.computeCrc32(cap_blob),
+        .sha256_hex = security.computeSha256Hex(cap_blob),
+    };
+    try testing.expectError(error.DecodeFailed, page_mod.stageVerifiedPage(a, &cap_vp, &geo, .{
+        .strict_bolt_geometry = true,
+        .max_decoded_bytes = 1024,
+    }));
 }
